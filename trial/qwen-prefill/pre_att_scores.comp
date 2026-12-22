@@ -1,0 +1,39 @@
+#version 450
+// Causal batched attention scores for prefill (1 <= n <= 64).
+// Writes S[(t * qHeads + h) * most + pos] = dot(Q[t, h], KC[layer, pos, h >> gqaLog2]) / sqrt(128)
+// for 0 <= pos <= basePos + t.
+//
+// Parameters:
+//   p[0]: c = layer * most * kDim
+//   p[1]: most (positions capacity of caches, multiple of 4, <= 8192)
+//   p[2]: kDim = kvHeads * 128
+//   p[3]: qHeads (16 for 0.6B, 32 for 4B)
+//   p[4]: gqaLog2 (1 for 0.6B, 2 for 4B)
+// Launch (n * qHeads * (basePos + n) + 63) / 64 groups of 64.
+// Adjacent threads share (t, h) and walk consecutive key positions pos for coalesced S writes and Q broadcast.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };        // p[0..4] as above
+layout(set = 0, binding = 1) readonly buffer CTRL { uint ctrl[]; };  // ctrl[0]: basePos, ctrl[1]: n
+layout(set = 0, binding = 2) readonly buffer Q { vec4 q[]; };        // in: [n, qHeads * 128]
+layout(set = 0, binding = 3) readonly buffer KC { vec4 kc[]; };      // in: [layer][pos][kDim]
+layout(set = 0, binding = 4) writeonly buffer S { float s[]; };      // out: [n * qHeads, most]
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint basePos = ctrl[0];
+  uint n = ctrl[1];
+  uint qHeads = p[3];
+  uint pCount = basePos + n;
+  uint th = idx / pCount;
+  if (th >= n * qHeads) return;
+  uint pos = idx - th * pCount;
+  uint t = th / qHeads;
+  if (pos > basePos + t) return;
+  uint h = th - t * qHeads;
+  uint qb = th * 32u;
+  uint kb = ((p[0] + pos * p[2]) >> 2) + (h >> p[4]) * 32u;
+  vec4 a = vec4(0.0);
+  for (uint c = 0u; c < 32u; c++) {
+    a += q[qb + c] * kc[kb + c];
+  }
+  s[th * p[1] + pos] = ((a.x + a.y) + (a.z + a.w)) * 0.08838834764831845;
+}

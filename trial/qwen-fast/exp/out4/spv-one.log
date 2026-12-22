@@ -1,0 +1,33 @@
+device: NVIDIA H100 NVL (NVK GH100)
+weights: 1192431616 bytes loaded in 555 ms
+prompt: 23 tokens
+ids: 785 12884 7952 6303 1576 315 279 1616 39020 83161 448 279 9237 594 16566 13 3197 39020 16211 1526 279 16566 11 432 1136 10175 279 23327 92859 320 12203 3100 8 803 1091 5021 92859 320 1151 323 18575 3100 568 1096 71816 11137 279 6303 3100 311 387 36967 803 11 3259 279 12884 4994 6303 13 22406 11 279 9237 594 16566 14056 1075 264 93610 11 57118 323 78735 287 279 3100 1119 2155 7987 11 892 42972 311 279 6303 1894 582 1490 13 758 2805 11 279 6303 1894 315 279 12884 374 4152 311 279 71816 315 39020 553 279 16566 13 4710 14037 1616 311 10339 432 374 429 279 6303 3100 374 36967 803 553 279 16566 11
+prompt: 22 tokens before the last in 60 ms: 369.6 tokens/second
+generated: 128 tokens in 414 ms: 308.9 tokens/second
+of that, from submission to done: 345 ms, 2.697 ms a token
+again 1: generated 128 tokens in 413 ms: 309.6 tokens/second, from submission to done 2.702 ms a token, 0 ids differ from the first run
+again 2: generated 128 tokens in 411 ms: 311.5 tokens/second, from submission to done 2.694 ms a token, 0 ids differ from the first run
+again 3: generated 128 tokens in 408 ms: 313.5 tokens/second, from submission to done 2.691 ms a token, 0 ids differ from the first run
+each launch 200 times in one submission, at position 149, microseconds for one:
+  shader       row  groups  with recording  submission to done  round the layers
+  embed          0      16             3.7                2.2               2.2
+  matvec_n       1     257             6.2                4.7               7.6
+  sum_norm       2      64             4.8                3.3               3.3
+  qk_rope        3      48             7.3                5.8               5.8
+  att_scores     4      38             8.7                7.1               7.1
+  att_mix        5     256             6.0                4.6               4.9
+  att_join       6      32             4.2                2.8               2.8
+  matvec_o       7     128             5.8                4.4               6.9
+  x_add          8      16             4.9                3.3               3.3
+  matvec_n       9     385             6.7                5.2               8.4
+  silu          10      48             5.2                3.7               3.7
+  matvec_d      11     128             6.9                5.5               9.1
+  x_add         12      16             4.8                3.4               3.3
+  matvec_n     337    9497           104.1              102.4             102.4
+  sum_norm     338    2374             8.4                6.9               6.9
+  amax1        339      38             9.0                7.5               7.5
+  amax2        340       1             8.1                6.7               6.7
+  amax2        341       1             6.1                4.6               4.6
+one token's 342 launches, from the table (layer 0's taken 28 times): 2.146 ms with recording, 1.639 ms submission to done, 1.984 ms round the layers
+in order, 20 times in one submission, submission to done: the 336 launches of the layers 2.179 ms, the last 5 launches 0.129 ms
+one token's 342 launches in order, 20 times in one submission: 3.089 ms a token with recording, 2.623 ms submission to done

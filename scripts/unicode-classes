@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Writes Uniml/Text/Classes.lean: the tables of Unicode code points the tokenizer's splitting needs.
+
+    scripts/unicode-classes > Uniml/Text/Classes.lean
+
+Four tables, each a list of ranges in rising order, from Python's copy of the Unicode database:
+letters (general category L), numbers (general category N), marks with a combining class (and the
+class), and code points that may not appear as they are in composed text (NFC), or may only after a
+look at what comes before them. Nobody edits the output by hand.
+"""
+import sys
+import unicodedata
+
+LAST = 0x10FFFF
+
+
+def ranges(member):
+    """Runs of code points for which member(c) holds the same non-None value."""
+    out = []
+    start = None
+    value = None
+    for c in range(LAST + 2):
+        v = member(c) if c <= LAST else None
+        if v != value:
+            if value is not None:
+                out.append((start, c - 1, value))
+            start, value = c, v
+    return out
+
+
+def category(prefix):
+    return lambda c: True if unicodedata.category(chr(c)).startswith(prefix) else None
+
+
+def combining(c):
+    return unicodedata.combining(chr(c)) or None
+
+
+def second_halves():
+    """Code points that are the second of a pair that composes, and so may need composing."""
+    found = set(range(0x1161, 0x1176)) | set(range(0x11A8, 0x11C3))  # Hangul vowels and finals
+    for c in range(LAST + 1):
+        if 0xD800 <= c <= 0xDFFF:
+            continue
+        d = unicodedata.decomposition(chr(c))
+        if not d or d.startswith("<"):
+            continue
+        parts = [int(p, 16) for p in d.split()]
+        if len(parts) == 2 and unicodedata.normalize("NFC", chr(parts[0]) + chr(parts[1])) == chr(c):
+            found.add(parts[1])
+    return found
+
+
+def main():
+    maybe = second_halves()
+
+    def uncomposed(c):
+        if 0xD800 <= c <= 0xDFFF:
+            return None
+        if c in maybe or unicodedata.normalize("NFC", chr(c)) != chr(c):
+            return True
+        return None
+
+    out = sys.stdout
+    out.write("/-\n")
+    out.write("Tables of Unicode code points for the tokenizer's splitting, as ranges in rising order.\n\n")
+    out.write(f"Written by scripts/unicode-classes from Unicode {unicodedata.unidata_version}. Not edited by hand.\n")
+    out.write("-/\n\nnamespace Uniml.Text.Classes\n")
+    for name, what, table, valued in [
+        ("letters", "General category L.", ranges(category("L")), False),
+        ("numbers", "General category N.", ranges(category("N")), False),
+        ("uncomposed", "Code points that composed text (NFC) does not have as they are, or has only "
+                       "after a look at what comes before.", ranges(uncomposed), False),
+        ("combining", "Marks with a combining class, and the class.", ranges(combining), True),
+    ]:
+        out.write(f"\n/-- {what} -/\n")
+        if valued:
+            out.write(f"def {name} : Array (UInt32 × UInt32 × UInt8) := #[\n")
+            items = [f"(0x{a:x}, 0x{b:x}, {v})" for a, b, v in table]
+        else:
+            out.write(f"def {name} : Array (UInt32 × UInt32) := #[\n")
+            items = [f"(0x{a:x}, 0x{b:x})" for a, b, _ in table]
+        for i in range(0, len(items), 6):
+            out.write("  " + ", ".join(items[i:i + 6]) + ("," if i + 6 < len(items) else "") + "\n")
+        out.write("]\n")
+    out.write("\nend Uniml.Text.Classes\n")
+
+
+if __name__ == "__main__":
+    main()

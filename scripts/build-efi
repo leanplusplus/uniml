@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# Builds a program in uniml as a relocatable UEFI application on the unified minimal runtime and
+# Lean's x86-64 Linux Init/Std archives. No EFI SDK is needed.
+#
+#   scripts/build-efi dev|tdx [executable]   (defaults to tdx and tdx-os)
+#
+# `tdx-os` links boot/efi/hw.c (single PCI device). GPU and crypto executables (`gpu-boot`,
+# `gpu-probe`, `crypto-check-efi`, etc.) link boot/hw.c (two PCI devices) and boot/cipher.c.
+#
+# Output paths:
+#   tdx-os: .lake/build/efi/<profile>/BOOTX64.EFI
+#   others: .lake/build/efi/<profile>/<executable>/BOOTX64.EFI
+set -euo pipefail
+
+profile="${1:-tdx}"
+case "$profile" in
+  tdx) require_tdx=1 ;;
+  dev) require_tdx=0 ;;
+  *) echo "usage: scripts/build-efi dev|tdx [executable]" >&2; exit 2 ;;
+esac
+name="${2:-tdx-os}"
+here="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$here"
+
+prefix="$(lean --print-prefix)"
+if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then
+  libs="$prefix/lib/lean"
+else
+  version="$(lean --version | sed -E 's/.*version ([0-9.]+).*/\1/')"
+  libs="${SILO_LINUX_TOOLCHAIN:-$HOME/.elan/cross/lean-$version-linux}/lib/lean"
+fi
+[[ -f "$libs/libInit.a" && -f "$libs/libStd.a" ]] || {
+  echo "build-efi: missing x86-64 Linux Lean archives in $libs" >&2; exit 2; }
+
+lake build mini-print "$name"
+
+out=".lake/build/efi/$profile"
+if [[ "$name" != tdx-os ]]; then out="$out/$name"; fi
+objects="$out/obj-$name"
+rm -rf "$objects"
+mkdir -p "$objects"
+
+clang="${SILO_CLANG:-$prefix/bin/clang}"
+clang_inc="${SILO_CLANG_INC:-$prefix/include/clang}"
+ld="${SILO_LD:-$prefix/bin/ld.lld}"
+if [[ ! -x "$ld" ]]; then
+  if [[ -x "$prefix/bin/ld64.lld" ]]; then
+    ln -sf "$prefix/bin/ld64.lld" "$objects/ld.lld"
+    ld="$objects/ld.lld"
+  elif [[ -x "${SILO_LLVM_BIN:-}/ld64.lld" ]]; then
+    ln -sf "$SILO_LLVM_BIN/ld64.lld" "$objects/ld.lld"
+    ld="$objects/ld.lld"
+  fi
+fi
+
+flags=(--target=x86_64-unknown-none-elf -ffreestanding -nostdinc -isystem "$clang_inc"
+       -I "$prefix/include" -I "$here/rt" -I "$here/boot" -I "$here/boot/efi" -O2 -fno-stack-protector
+       -mno-red-zone -fPIE
+       -ffile-prefix-map="$here/"= -ffile-prefix-map="$prefix/"=lean-toolchain/
+       -fdata-sections -ffunction-sections)
+
+inputs=()
+compile() {
+  local from="$1"; shift
+  local obj="$objects/${#inputs[@]}.o"
+  "$clang" -c "${flags[@]}" "$@" "$from" -o "$obj"
+  inputs+=("$obj")
+}
+
+use_silicon_shims=0
+if [[ -n "${LEAN_SILICON:-}" && -x "$LEAN_SILICON" ]]; then
+  use_silicon_shims=1
+fi
+if [[ "$use_silicon_shims" == "1" ]]; then
+  "$LEAN_SILICON" --target x86_64-unknown-none-elf --function-sections --quiet emit-mini-rt "$objects/silicon_mini_rt.o"
+  inputs+=("$objects/silicon_mini_rt.o")
+  mkdir -p "$objects/mini"
+  lean438_renames=0
+  if [[ -f "$prefix/include/lean/lean.h" ]] && grep -q 'lean_nat_big_shiftl' "$prefix/include/lean/lean.h"; then
+    lean438_renames=1
+  fi
+  for part in alloc free number array small hash string secret shims; do
+    "$here/.lake/build/bin/mini-print" --json "$part" > "$objects/mini/$part.json"
+    mini_flags=()
+    if [[ "$part" == "secret" ]]; then
+      mini_flags+=(--secret)
+    elif [[ "$lean438_renames" == "1" && "$part" == "small" ]]; then
+      mini_flags+=(--rename lean_nat_shiftl=lean_nat_big_shiftl)
+    elif [[ "$lean438_renames" == "1" && "$part" == "string" ]]; then
+      mini_flags+=(--rename lean_string_push=lean_string_push_cold)
+    fi
+    "$LEAN_SILICON" --target x86_64-unknown-none-elf --function-sections --quiet compile-mini \
+      "$objects/mini/$part.json" "$objects/mini/$part.o" ${mini_flags[@]+"${mini_flags[@]}"}
+    inputs+=("$objects/mini/$part.o")
+  done
+else
+  "$here/scripts/print-runtime" "$objects/printed"
+  for src in "$here"/rt/*.c "$objects"/printed/*.c; do
+    compile "$src" -Wall -Wextra -Werror
+  done
+  compile "$here/rt/bare/libc.c" -fno-builtin -Wall -Wextra -Werror
+  compile "$here/rt/bare/platform.c" -Wall -Wextra -Werror
+fi
+compile "$here/boot/efi/platform.c" -DREQUIRE_TDX="$require_tdx" -Wall -Wextra -Werror
+hw_extra=()
+if [[ "$use_silicon_shims" == "1" ]]; then
+  hw_extra+=(-DLEAN_SILICON_NATIVE_SHIMS)
+fi
+case "$name" in
+  tdx-os)
+    compile "$here/boot/efi/hw.c" ${hw_extra[@]+"${hw_extra[@]}"} -Wall -Wextra -Werror
+    ;;
+  *)
+    compile "$here/boot/hw.c" ${hw_extra[@]+"${hw_extra[@]}"} -Wall -Wextra -Werror
+    compile "$here/boot/cipher.c" -Wall -Wextra -Werror
+    ;;
+esac
+
+# C from Lake's actual dependency closure, never its hosted platform objects.
+# When `LEAN_SILICON` points to a `lean-silicon` executable, compile each project Lean module
+# natively via `lean-silicon` (zero Clang on Lean code), falling back to Clang only on error
+# (or failing closed if `LEAN_SILICON_STRICT=1`).
+lean=()
+silicon_ok=0
+silicon_fb=0
+while IFS= read -r arg; do
+  arg="${arg#\"}"; arg="${arg%\"}"
+  case "$arg" in
+    *.c.o.export)
+      cpath="${arg%.o.export}"
+      if [[ -n "${LEAN_SILICON:-}" && -x "$LEAN_SILICON" ]]; then
+        rel="${cpath#$here/.lake/build/ir/}"
+        lean_src="$here/${rel%.c}.lean"
+        setup_json="${cpath%.c}.setup.json"
+        obj="$objects/${#inputs[@]}.o"
+        if [[ -f "$lean_src" && -f "$setup_json" ]] && \
+           lake env "$LEAN_SILICON" --arch x86_64 --format elf64 --function-sections --quiet \
+             --setup "$setup_json" compile-file "$lean_src" "$obj" >/dev/null 2>"$obj.silicon.err"; then
+          inputs+=("$obj")
+          silicon_ok=$((silicon_ok + 1))
+        elif [[ "${LEAN_SILICON_STRICT:-0}" == "1" ]]; then
+          cat "$obj.silicon.err" >&2
+          exit 1
+        else
+          echo "build-efi: lean-silicon fallback to clang for ${rel%.c}: $(tail -n 1 "$obj.silicon.err")" >&2
+          compile "$cpath" -DNDEBUG -mno-implicit-float -fno-vectorize -fno-slp-vectorize -w
+          silicon_fb=$((silicon_fb + 1))
+        fi
+      else
+        compile "$cpath" -DNDEBUG -mno-implicit-float -fno-vectorize -fno-slp-vectorize -w
+      fi
+      lean+=("$cpath")
+      ;;
+  esac
+done < ".lake/build/bin/$name.rsp"
+if [[ -n "${LEAN_SILICON:-}" ]]; then
+  echo "build-efi: lean-silicon native x86-64 ELF64: ${silicon_ok}/${#lean[@]} modules (clang fallback: ${silicon_fb})" >&2
+fi
+
+# Lean's library is started for running only, and the parts of it that only the compiler uses stay out
+# of the image (scripts/runtime-start). The program is linked whole first, for the check that nothing
+# the image runs is left unmade by that.
+start=()
+while IFS= read -r arg; do start+=("$arg"); done < <(python3 "$here/scripts/runtime-start" "$objects/start.c" "${lean[@]}")
+[[ ${#start[@]} -gt 0 ]] || exit 1
+
+has_secrets="0"
+keep_syms=()
+if [[ -x "$prefix/bin/lean-bincheck" ]]; then
+  while IFS= read -r sym; do
+    if [[ -n "$sym" ]]; then
+      has_secrets="1"
+      keep_syms+=(-u "$sym")
+    fi
+  done < <(python3 - "$objects/image.secret.json" "$use_silicon_shims" "${lean[@]}" <<'PY'
+import json, pathlib, sys
+out_path = pathlib.Path(sys.argv[1])
+use_silicon_mini = sys.argv[2] == "1"
+funcs = []
+seen = set()
+for src in sys.argv[3:]:
+    mf = pathlib.Path(src + ".secret.json")
+    if not mf.is_file():
+        continue
+    data = json.loads(mf.read_text(encoding="utf-8"))
+    for entry in data.get("symbols", []):
+        sym = entry.get("symbol") or entry.get("name")
+        if sym and sym not in seen:
+            seen.add(sym)
+            funcs.append(entry)
+if use_silicon_mini:
+    for entry in [
+        dict(tier="fast", symbol="silo_secret_equal", secretRegs=[], pubRegs=["arg0", "arg1", "arg2"], objShapes=[], expectWipeBytes=0, expectClean=True),
+        dict(tier="fast", symbol="silo_secret_select", secretRegs=["arg0", "arg1", "arg2"], pubRegs=[], objShapes=[], expectWipeBytes=0, expectClean=True),
+    ]:
+        if entry["symbol"] not in seen:
+            seen.add(entry["symbol"])
+            funcs.append(entry)
+if funcs:
+    out_path.write_text(json.dumps({"symbols": funcs}, indent=2) + "\n", encoding="utf-8")
+    for entry in funcs:
+        print(entry.get("symbol") or entry.get("name"))
+PY
+)
+fi
+
+stdlib_links=()
+if [[ "$use_silicon_shims" == "1" ]]; then
+  stdlib_builder="${LEAN_SILICON_STDLIB_BUILDER:-$here/scripts/build-stdlib-silicon.py}"
+  ar_bin="${SILO_AR:-}"
+  if [[ -z "$ar_bin" && -n "${SILO_LLVM_BIN:-}" && -x "$SILO_LLVM_BIN/llvm-ar" ]]; then
+    ar_bin="$SILO_LLVM_BIN/llvm-ar"
+  elif [[ -z "$ar_bin" && -x "$prefix/bin/llvm-ar" ]]; then
+    ar_bin="$prefix/bin/llvm-ar"
+  fi
+  stdlib_args=(
+    --target x86_64-unknown-none-elf
+    --app-dir "$here"
+    --inputs "${inputs[@]}"
+    --out "$objects/libLeanStdSilicon.a"
+    --lean-silicon "$LEAN_SILICON"
+    --toolchain "$prefix"
+    --libs-dir "$libs"
+    --pkgs Init,Std
+    --function-sections
+  )
+  if [[ -n "$ar_bin" && -x "$ar_bin" ]]; then
+    stdlib_args+=(--ar "$ar_bin")
+  fi
+  if [[ "${LEAN_SILICON_STRICT:-0}" == "1" ]]; then
+    stdlib_args+=(--strict)
+  fi
+  python3 "$stdlib_builder" "${stdlib_args[@]}"
+  stdlib_links=("$objects/libLeanStdSilicon.a")
+else
+  stdlib_links=(--start-group "$libs/libInit.a" "$libs/libStd.a" --end-group)
+fi
+
+link=("$ld" -pie --no-dynamic-linker -z text -z defs --gc-sections -T "$here/boot/efi/link.ld")
+"${link[@]}" ${keep_syms[@]+"${keep_syms[@]}"} -Map="$objects/whole.map" -o "$objects/whole.elf" "${inputs[@]}" \
+  "${stdlib_links[@]}"
+if [[ "$use_silicon_shims" == "1" ]]; then
+  wrap_syms=()
+  for w in "${start[@]}"; do
+    wrap_syms+=("${w#--wrap=}")
+  done
+  "$LEAN_SILICON" --target x86_64-unknown-none-elf --function-sections --quiet emit-wrap-thunks "$objects/start.o" "${wrap_syms[@]}"
+  inputs+=("$objects/start.o")
+else
+  compile "$objects/start.c" -Wall -Wextra -Werror
+fi
+"${link[@]}" ${keep_syms[@]+"${keep_syms[@]}"} "${start[@]}" -Map="$objects/image.map" -o "$objects/image.elf" "${inputs[@]}" \
+  "${stdlib_links[@]}"
+python3 "$here/scripts/runtime-start" --check "$objects/whole.map" "$objects/image.map"
+rm -f "$objects/whole.elf"
+
+if [[ -x "$prefix/bin/lean-bincheck" && "$has_secrets" == "1" ]]; then
+  "$prefix/bin/lean-bincheck" sail-audit --strict --binary "$objects/image.elf" --manifest "$objects/image.secret.json"
+fi
+
+python3 "$here/boot/efi/mkefi.py" "$objects/image.elf" "$out/BOOTX64.EFI"
+echo "$out/BOOTX64.EFI"

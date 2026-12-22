@@ -1,0 +1,36 @@
+name = "uniml-ct-audit"
+defaultTargets = ["uniml_ct_audit"]
+
+[[lean_lib]]
+name = "UnimlSecret"
+srcDir = ".."
+roots = ["Secret"]
+
+[[lean_lib]]
+name = "UnimlFast"
+srcDir = ".."
+roots = ["Fast.Bytes"]
+
+[[lean_lib]]
+name = "UnimlTls"
+srcDir = ".."
+roots = ["Tls.X25519", "Tls.ChaCha20", "Tls.Poly1305"]
+
+[[lean_lib]]
+name = "UnimlAesGcmP384"
+srcDir = ".."
+roots = ["Uniml.Crypto.Aes", "Uniml.Crypto.Gcm", "Uniml.Crypto.P384"]
+
+[[lean_exe]]
+name = "uniml_ct_audit"
+root = "Main"
+secretAudit = "strict"
+
+[[lean_lib]]
+name = "UnimlCtLeak"
+roots = ["LeakImpl", "LeakSpec"]
+
+[[lean_exe]]
+name = "uniml_ct_audit_leak"
+root = "LeakMain"
+secretAudit = "strict"

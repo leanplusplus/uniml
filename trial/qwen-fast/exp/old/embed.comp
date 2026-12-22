@@ -1,0 +1,14 @@
+#version 450
+// The embedding of one token: row tok[0] of the embedding matrix, widened from bf16.
+// 1024 threads: 16 groups of 64. Thread i writes x[i].
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };    // the flat weights file
+layout(set = 0, binding = 1) readonly buffer T { uint tok[]; };  // tok[0]: the token id
+layout(set = 0, binding = 2) writeonly buffer X { float x[]; };  // hidden state, 1024
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  // The embedding is the first tensor in the file, so its element e is half (e & 1) of word e / 2.
+  uint e = tok[0] * 1024u + i;
+  uint u = w[e >> 1];
+  x[i] = uintBitsToFloat((u >> ((e & 1u) * 16u)) << 16);
+}

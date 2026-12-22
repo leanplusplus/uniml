@@ -1,0 +1,610 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>uniml: Qwen3-4B &amp; 0.6B on an H100 from a Lean unikernel in confidential mode</title>
+<meta name="description" content="Qwen3-4B (202 tok/s) and Qwen3-0.6B (353–398 tok/s) running on an NVIDIA H100 from a bare-metal Lean 4 unikernel inside an Intel TDX trust domain — no Linux, no NVIDIA driver, no CUDA in the guest — with HPKE-sealed multi-turn OS sessions and dual TDX + NVIDIA attestation.">
+<meta property="og:title" content="uniml: Qwen3-4B &amp; 0.6B on an H100 from a Lean unikernel in confidential mode">
+<meta property="og:description" content="Private inference with proof: Qwen3-4B at 202 tok/s (97% of CUDA CC) and Qwen3-0.6B at 353–398 tok/s in H100 confidential mode from a Lean 4 unikernel inside Intel TDX, with HPKE-sealed Q&amp;A and dual Intel TDX + NVIDIA P-384 attestation.">
+<meta property="og:type" content="website">
+<style>
+  :root {
+    --paper: #f6f4ef; --card: #fffdf9; --ink: #1b1d1c; --soft: #5d635f; --line: #dcd8cd;
+    --accent: #0f6b52; --accent-ink: #ffffff; --good-bg: #e2f1ea; --warn: #8a6100; --warn-bg: #f7ecd0;
+    --code: #f0ede5;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+    --sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #121514; --card: #1a1e1c; --ink: #e9ebe7; --soft: #9aa39d; --line: #2c3330;
+      --accent: #43c59e; --accent-ink: #06231a; --good-bg: #12322a; --warn: #e6bd5a; --warn-bg: #33290f;
+      --code: #0e1110;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 17px/1.6 var(--sans); }
+  main { max-width: 900px; margin: 0 auto; padding: 28px 16px 80px; }
+  a { color: var(--accent); }
+  .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+         font-size: 0.88rem; color: var(--soft); }
+  .top .name { font: 600 1rem var(--mono); color: var(--ink); text-decoration: none; }
+  .top nav a { margin-left: 16px; text-decoration: none; }
+  .top nav a:first-child { margin-left: 0; }
+  h1 { font-size: clamp(2rem, 6vw, 3.15rem); line-height: 1.06; letter-spacing: -0.03em; margin: 44px 0 18px;
+       max-width: 19ch; }
+  h2 { font-size: 1.45rem; letter-spacing: -0.015em; line-height: 1.2; margin: 0 0 10px; }
+  h3 { font-size: 1rem; margin: 0 0 6px; }
+  p { margin: 0 0 14px; }
+  .lede { font-size: 1.16rem; color: var(--soft); max-width: 64ch; }
+  .lede strong { color: var(--ink); font-weight: 600; }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 24px 0 8px; }
+  .button { display: inline-block; font-weight: 600; text-decoration: none; padding: 11px 18px;
+            border-radius: 10px; border: 1px solid var(--line); color: var(--ink); background: var(--card); }
+  .button.main { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin: 34px 0 0; }
+  .fact { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .fact b { display: block; font-size: 1.5rem; letter-spacing: -0.02em; line-height: 1.15; }
+  .fact span { color: var(--soft); font-size: 0.86rem; display: block; margin-top: 4px; }
+  section { margin-top: 58px; }
+  .eyebrow { font: 600 0.72rem/1 var(--mono); letter-spacing: 0.1em; text-transform: uppercase;
+             color: var(--accent); margin-bottom: 10px; }
+  .wide { max-width: 66ch; }
+  .stack { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; margin-top: 18px; background: var(--card); }
+  .layer { display: grid; grid-template-columns: minmax(140px, 210px) 1fr; gap: 4px 18px; padding: 12px 16px;
+           border-top: 1px solid var(--line); }
+  .layer:first-child { border-top: 0; }
+  .layer b { font-weight: 600; }
+  .layer span { color: var(--soft); font-size: 0.93rem; }
+  .layer .lang { font: 0.74rem var(--mono); color: var(--accent); display: block; margin-top: 2px; }
+  .layer.c .lang { color: var(--warn); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-top: 18px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  .card p { color: var(--soft); font-size: 0.94rem; margin: 0; }
+  .card .when { font: 0.74rem var(--mono); color: var(--accent); margin-bottom: 6px; display: block; }
+  code { font: 0.86em var(--mono); background: var(--code); padding: 1px 5px; border-radius: 4px;
+         overflow-wrap: anywhere; }
+  pre { margin: 14px 0 0; padding: 14px 16px; background: var(--code); border-radius: 10px; overflow-x: auto;
+        font: 0.82rem/1.55 var(--mono); }
+  .table { overflow-x: auto; margin-top: 16px; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
+  th, td { text-align: left; padding: 8px 14px 8px 0; border-top: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--soft); font-weight: 500; border-top: 0; }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tr.hl td { background: var(--good-bg); font-weight: 600; }
+  tr.hl td:first-child { padding-left: 8px; border-radius: 6px 0 0 6px; }
+  tr.hl td:last-child { padding-right: 8px; border-radius: 0 6px 6px 0; }
+  .note { background: var(--warn-bg); color: var(--warn); border-radius: 10px; padding: 12px 16px;
+          font-size: 0.94rem; margin-top: 18px; }
+  .note strong { font-weight: 600; }
+  .block { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px;
+           margin-top: 18px; }
+  .block dl { display: grid; grid-template-columns: minmax(130px, 190px) 1fr; gap: 6px 18px; margin: 0; }
+  .block dt { color: var(--soft); font-size: 0.9rem; }
+  .block dd { margin: 0; overflow-wrap: anywhere; font-size: 0.94rem; }
+  ul.plain { margin: 12px 0 0; padding-left: 20px; }
+  ul.plain li { margin-bottom: 9px; }
+  .two { display: grid; gap: 22px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); margin-top: 6px; }
+  footer { margin-top: 64px; padding-top: 20px; border-top: 1px solid var(--line); color: var(--soft);
+           font-size: 0.86rem; }
+  @media (max-width: 560px) {
+    .layer { grid-template-columns: 1fr; }
+    .block dl { grid-template-columns: 1fr; gap: 0; }
+    .block dd { margin-bottom: 10px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <div class="top">
+    <a class="name" href="./">uniml</a>
+    <nav>
+      <a href="#results">Results</a><a href="#stack">Architecture</a><a href="#findings">How CC works</a>
+      <a href="#trust">Trust &amp; limits</a><a href="#try">Try it</a>
+      <a href="os.html">unimlOS Desktop</a>
+      <a href="https://github.com/leanplusplus/uniml">GitHub</a>
+    </nav>
+  </div>
+
+  <h1>Private inference on an H100, with no Linux in the guest.</h1>
+  <p class="lede"><code>uniml</code> runs <strong>Qwen3-4B</strong> and <strong>Qwen3-0.6B</strong> on a passed-through NVIDIA H100 from a
+    <strong>Lean 4 unikernel</strong> (<a href="https://github.com/posix4e/cluck">silo-os</a>) inside an
+    Intel TDX trust domain: <strong>no Linux, no C library, no NVIDIA driver, and no CUDA</strong> inside the
+    guest. In the card's confidential mode, prompts, multi-turn <a href="os.html">OS shell sessions</a>, and answers
+    are sealed end-to-end with HPKE to an ephemeral key vouched for by both an Intel TDX quote and the H100's signed
+    SPDM attestation.</p>
+  <div class="actions">
+    <a class="button main" href="#results">Jump to results</a>
+    <a class="button" href="os.html">Launch unimlOS Desktop</a>
+    <a class="button" href="#try">Try it</a>
+    <a class="button" href="https://github.com/leanplusplus/uniml">Source on GitHub</a>
+    <a class="button" href="https://github.com/leanplusplus/uniml/blob/main/THREAT_MODEL.md">Threat model</a>
+    <a class="button" href="https://github.com/leanplusplus/uniml/issues/2">Issue #2</a>
+  </div>
+
+  <div class="facts">
+    <div class="fact"><b>202 tok/s (4B)</b><span>Qwen3-4B in H100 confidential mode (96.7% of CUDA CC), 128/128 exact fp32 &amp; bf16 IDs</span></div>
+    <div class="fact"><b>353–398 tok/s</b><span>Qwen3-0.6B in H100 confidential mode, 128/128 exact PyTorch fp32 token IDs</span></div>
+    <div class="fact"><b>8,192 context</b><span>multi-turn KV cache + HPKE-sealed <code>'o'</code> neural desktop apps, VFS &amp; shell</span></div>
+    <div class="fact"><b>2 hardware roots</b><span>Intel TDX quote (RTMR1 from EFI image) + NVIDIA Device Identity CA P-384 chain &amp; 64 signed measurements</span></div>
+  </div>
+
+  <section id="results">
+    <div class="eyebrow">Results · 2026-12-03</div>
+    <h2>Speed and correctness against Mesa and CUDA</h2>
+    <p class="wide">All measurements on the same machine: one host with Intel TDX (two Xeon Gold 6526Y, Linux 7.0,
+      QEMU 10.2.1) and one NVIDIA H100 NVL 94 GB (PCI <code>10de:2321</code>) passed through whole via
+      <code>vfio-pci</code>, running NVIDIA's GSP firmware <code>570.144</code> (and NVIDIA driver 580.196.07 /
+      CUDA 13.0 for the llama.cpp reference rows). Every <code>uniml</code> run checked greedy decoding on the
+      23-token reference prompt (128 generated tokens, end tokens suppressed): <strong>128 of 128 match PyTorch in
+      32-bit floats</strong> (and the first 66 match the bf16 reference, where PyTorch fp32 also diverges).</p>
+
+    <h3 style="margin-top:24px">Qwen3-4B (run 86 · 8.05 GB bf16 weights · 36 layers · 4K context)</h3>
+    <p class="wide">Measured on the same H100 NVL and TDX host with <code>cc-qwen4b-try.sh 86</code>: greedy decoding
+      on the 23-token reference prompt (128 generated tokens) matched <strong>128 of 128 PyTorch fp32 and bf16 token IDs</strong>
+      in both ordinary and confidential mode.</p>
+    <div class="table">
+      <table>
+        <thead>
+          <tr>
+            <th>Stack (Qwen3-4B)</th>
+            <th>Mode</th>
+            <th class="n">Generated tok/s</th>
+            <th class="n">Prompt tok/s</th>
+            <th>Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="hl">
+            <td><code>uniml</code> (Lean unikernel + TDX)</td>
+            <td>Confidential (CC)</td>
+            <td class="n">202</td>
+            <td class="n">39 cold</td>
+            <td>Run 86: <code>8.05 GB</code> via <code>'W'</code> + CE decrypt at <code>53 MiB/s</code>, 438 jobs/tok; 3-turn sealed <code>'o'</code> OS session (<code>pos=155→208→228/4096</code>)</td>
+          </tr>
+          <tr>
+            <td><code>uniml</code> (Lean unikernel + TDX)</td>
+            <td>Ordinary</td>
+            <td class="n">209</td>
+            <td class="n">88 cold</td>
+            <td>Run 86: <code>260 ms</code> cold 23-tok prompt, <code>606 ms</code> for 127 gen tokens; <code>59 MiB/s</code> load</td>
+          </tr>
+          <tr>
+            <td>Linux + llama.cpp (Vulkan / Mesa)</td>
+            <td>Ordinary VM</td>
+            <td class="n">100</td>
+            <td class="n">—</td>
+            <td>Same Mesa Hopper Vulkan stack on Linux</td>
+          </tr>
+          <tr>
+            <td>Linux + llama.cpp (CUDA 13, NVIDIA 580)</td>
+            <td>Confidential (TDX)</td>
+            <td class="n">209</td>
+            <td class="n">—</td>
+            <td>CUDA CC ceiling; <code>uniml</code> CC reaches <strong>96.7%</strong> of CUDA CC</td>
+          </tr>
+          <tr>
+            <td>Linux + llama.cpp (CUDA 13, NVIDIA 580)</td>
+            <td>Ordinary VM</td>
+            <td class="n">213</td>
+            <td class="n">—</td>
+            <td>Ordinary-mode CUDA reference ceiling</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 style="margin-top:28px">Qwen3-0.6B (runs 71–80 · 1.19 GB bf16 weights · 28 layers)</h3>
+    <div class="table">
+      <table>
+        <thead>
+          <tr>
+            <th>Stack</th>
+            <th>Mode</th>
+            <th class="n">Generated tok/s</th>
+            <th class="n">Prompt tok/s</th>
+            <th>Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="hl">
+            <td><code>uniml</code> (Lean unikernel + TDX)</td>
+            <td>Confidential (CC)</td>
+            <td class="n">353–398</td>
+            <td class="n">460–469 warm</td>
+            <td>Runs 75–76: 395 / 353 on 128-tok ref; 398 warm (<code>batch=16</code>); 365–375 ms cold 23-tok prompt; 248 cold gen in run 78</td>
+          </tr>
+          <tr>
+            <td><code>uniml</code> (Lean unikernel + TDX)</td>
+            <td>Ordinary</td>
+            <td class="n">331–423</td>
+            <td class="n">500 warm</td>
+            <td>331–423 across fresh starts (382 run 80, 403 run 74); 457 warm gen on second prompt; 175–181 cold prompt</td>
+          </tr>
+          <tr>
+            <td>Linux + Mesa NVK (same 13 shaders)</td>
+            <td>Ordinary VM</td>
+            <td class="n">259–323</td>
+            <td class="n">—</td>
+            <td>Same Mesa-compiled shaders driven through Vulkan; 259–269 fresh process, 323 warm</td>
+          </tr>
+          <tr>
+            <td>Linux + llama.cpp (Vulkan / Mesa)</td>
+            <td>Ordinary VM</td>
+            <td class="n">311</td>
+            <td class="n">7,500–9,250</td>
+            <td><code>llama-bench -ngl 99 -p 512 -n 128 -r 3</code> (prompt batched at 512 tokens)</td>
+          </tr>
+          <tr>
+            <td>Linux + llama.cpp (CUDA 13, NVIDIA 580)</td>
+            <td>Confidential (TDX)</td>
+            <td class="n">560</td>
+            <td class="n">52,600</td>
+            <td>Reference ceiling in TDX CC mode (88% of ordinary CUDA); single <code>llama-bench</code> run</td>
+          </tr>
+          <tr>
+            <td>Linux + llama.cpp (CUDA 13, NVIDIA 580)</td>
+            <td>Ordinary VM</td>
+            <td class="n">633</td>
+            <td class="n">55,600</td>
+            <td>Ordinary-mode CUDA reference ceiling; <code>uniml</code> CC reaches 63%–71% of CUDA CC</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 style="margin-top:28px">Confidential-mode startup, weight transfer, and proof timings</h3>
+    <p class="wide">Numbers from clean confidential-mode runs 71, 75, 76, and 78 with zero runtime firmware asserts
+      and <code>CC mode is off</code> verified afterwards on every run.</p>
+    <h3 style="margin-top:24px">Qwen3-4B (run 86 · 8.05 GB bf16 weights · 36 layers · 4K context)</h3>
+    <p class="wide">Measured on the same H100 NVL and TDX host with <code>cc-qwen4b-try.sh 86</code>: greedy decoding
+      on the 23-token reference prompt (128 generated tokens) matched <strong>128 of 128 PyTorch fp32 and bf16 token IDs</strong>
+      in both ordinary and confidential mode.</p>
+    <div class="table">
+      <table>
+        <thead>
+          <tr>
+            <th>Stack (Qwen3-4B)</th>
+            <th>Mode</th>
+            <th class="n">Generated tok/s</th>
+            <th class="n">Prompt tok/s</th>
+            <th>Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="hl">
+            <td><code>uniml</code> (Lean unikernel + TDX)</td>
+            <td>Confidential (CC)</td>
+            <td class="n">202</td>
+            <td class="n">39 cold</td>
+            <td>Run 86: <code>8.05 GB</code> via <code>'W'</code> + CE decrypt at <code>53 MiB/s</code>, 438 jobs/tok; 3-turn sealed <code>'o'</code> OS session (<code>pos=155→208→228/4096</code>)</td>
+          </tr>
+          <tr>
+            <td><code>uniml</code> (Lean unikernel + TDX)</td>
+            <td>Ordinary</td>
+            <td class="n">209</td>
+            <td class="n">88 cold</td>
+            <td>Run 86: <code>260 ms</code> cold 23-tok prompt, <code>606 ms</code> for 127 gen tokens; <code>59 MiB/s</code> load</td>
+          </tr>
+          <tr>
+            <td>Linux + llama.cpp (Vulkan / Mesa)</td>
+            <td>Ordinary VM</td>
+            <td class="n">100</td>
+            <td class="n">—</td>
+            <td>Same Mesa Hopper Vulkan stack on Linux</td>
+          </tr>
+          <tr>
+            <td>Linux + llama.cpp (CUDA 13, NVIDIA 580)</td>
+            <td>Confidential (TDX)</td>
+            <td class="n">209</td>
+            <td class="n">—</td>
+            <td>CUDA CC ceiling; <code>uniml</code> CC reaches <strong>96.7%</strong> of CUDA CC</td>
+          </tr>
+          <tr>
+            <td>Linux + llama.cpp (CUDA 13, NVIDIA 580)</td>
+            <td>Ordinary VM</td>
+            <td class="n">213</td>
+            <td class="n">—</td>
+            <td>Ordinary-mode CUDA reference ceiling</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 style="margin-top:28px">Qwen3-0.6B (runs 71–80 · 1.19 GB bf16 weights · 28 layers)</h3>
+    <div class="table">
+      <table>
+        <thead>
+          <tr><th>Phase</th><th class="n">Measured</th><th>What happens</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>SPDM 1.1 exchange + GSP 570.144 boot</td>
+            <td class="n">2,934 ms</td>
+            <td>P-384 ECDH, NVIDIA cert chain check, encrypted RPC queues, 64 signed measurements (~32 ms with AES-NI)</td>
+          </tr>
+          <tr>
+            <td>Engine state + compute &amp; CE channels</td>
+            <td class="n">154 + 73 + 35 ms</td>
+            <td>Throwaway golden-context channel, compute channel, and enciphering <code>0xc8b5</code> copy channel (<code>0x20802a0d</code> + <code>0x20800ae2</code>)</td>
+          </tr>
+          <tr>
+            <td>Copy-engine enciphered round-trip (16 KiB)</td>
+            <td class="n">3.6–3.8 ms</td>
+            <td>Enciphered H2D decrypt (<code>Lce00_h2d_user</code>) and D2H encrypt (<code>Lce00_d2h_user</code>), advancing nonce verified twice</td>
+          </tr>
+          <tr>
+            <td>1.19 GB weights encrypted &amp; CE-decrypted</td>
+            <td class="n">20.0–22.3 s</td>
+            <td><code>1,192,431,616 B</code> (SHA-256 <code>dd0a6884…a60e</code>), 2 MiB chunks, 51–56 MiB/s including SHA-256 and AES-256-GCM</td>
+          </tr>
+          <tr>
+            <td>Encrypted readback &amp; SHA-256 verify</td>
+            <td class="n">9.3–10.3 s</td>
+            <td>All 1.19 GB brought back out via CE encrypt (<code>Copier.bring</code>) and hashed again: identical</td>
+          </tr>
+          <tr>
+            <td>Qwen3-0.6B setup</td>
+            <td class="n">28–34 ms</td>
+            <td>2 MiB zeroed small-array page, 13 shader programs, 342 compute jobs/token baked once into card memory</td>
+          </tr>
+          <tr>
+            <td>Qwen3-4B weights (8.05 GB) CE-decrypted + verify</td>
+            <td class="n">143.1 s + 66.5 s</td>
+            <td><code>8,045,436,928 B</code> (SHA-256 <code>b7148744…359f</code>) via 64-bit <code>'W'</code> at <code>53 MiB/s</code>; readback verify <code>66,526 ms</code>; <code>60 ms</code> model setup</td>
+          </tr>
+          <tr>
+            <td>Sealed multi-turn <code>'o'</code> OS session (run 86)</td>
+            <td class="n">3 turns + <code>'k'</code></td>
+            <td>4K KV cache (<code>pos=155→208→228/4096</code>); each turn verified via <code>check-answer --require-cc</code> &amp; TDX + NVIDIA P-384 quotes</td>
+          </tr>
+          <tr>
+            <td>Sealed Q&amp;A + dual quotes (0.6B, run 78)</td>
+            <td class="n">2 × 5,243 B quotes</td>
+            <td><code>'k'</code> attested sealing key + <code>'e'</code> HPKE-sealed Q&amp;A; 23 prompt tokens, 60 out; zero plaintext on wire</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="stack">
+    <div class="eyebrow">Architecture</div>
+    <h2>What runs inside the 2.3 MB trust domain</h2>
+    <p class="wide">Everything that parses untrusted input — network packets, firmware headers, SPDM messages, X.509
+      certificates, GSP queue replies, tokenizer files, and HPKE envelopes — is written in Lean 4. Two small C files
+      sit underneath (<code>boot/hw.c</code>, 432 lines; <code>boot/cipher.c</code>, 125 lines), and thirteen Hopper
+      compute shaders are compiled offline by Mesa and embedded as instruction words covered by <code>RTMR1</code>.</p>
+    <div class="stack">
+      <div class="layer">
+        <div><b>Model &amp; service</b><span class="lang">Lean</span></div>
+        <span><code>GpuBoot.lean</code>, <code>Uniml/Model/Qwen.lean</code> (configurable <code>Qwen.Config</code> for Qwen3-4B 438 jobs/tok and Qwen3-0.6B 342 jobs/tok, 4,096-position KV caches, multi-turn <code>'o'</code> OS sessions),
+          <code>Uniml/Text/</code> (hand-written BPE tokenizer matching Hugging Face on 75/76 cases and refusing non-NFC),
+          and <code>Uniml/Proof.lean</code> (<code>UNIMLKEY1</code>, <code>UNIMLANS2</code>).</span>
+      </div>
+      <div class="layer">
+        <div><b>Sealing &amp; crypto</b><span class="lang">Lean + 125 lines C</span></div>
+        <span><code>silo-os</code> <code>Tls.Hpke</code> (RFC 9180 Base X25519 / HKDF-SHA-256 / ChaCha20-Poly1305, zero new C,
+          constant-time <code>secret.c</code> from <code>mini-print</code>) plus <code>Uniml/Crypto/</code> (P-384,
+          HMAC/HKDF-SHA-384, AES-256-GCM, RSA-PSS 3072) and <code>boot/cipher.c</code> (AES-NI / PCLMUL inner loops,
+          differential-tested against pure Lean).</span>
+      </div>
+      <div class="layer">
+        <div><b>H100 GPU driver</b><span class="lang">Lean</span></div>
+        <span><code>Uniml/Gpu/</code>: <code>Start.lean</code>, <code>Exchange.lean</code> (SPDM 1.1), <code>Queue.lean</code>
+          (AES-GCM GSP RPC queues), <code>Rm.lean</code> (<code>0x20800afa</code>), <code>Space.lean</code> (6-level Hopper
+          page tables, 4 KiB &amp; 2 MiB pages), <code>Channel.lean</code>, <code>Copy.lean</code> (enciphering
+          <code>0xc8b5</code> CE), <code>Compute.lean</code>, and <code>Runner.lean</code>.</span>
+      </div>
+      <div class="layer c">
+        <div><b>Compute shaders</b><span class="lang">Mesa NAK → Hopper ISA 90</span></div>
+        <span><code>Uniml/Model/QwenPrograms.lean</code>: 13 compute shaders (plus 3 Qwen3-4B <code>matvec</code> widths) compiled offline from
+          <code>trial/qwen-fast/*.comp</code> by Mesa commit <code>c9fd312</code> with the two-line fix in
+          <code>trial/mesa-hopper.patch</code> (<code>NAK_DEBUG=nougpr</code>). Embedded as bytes inside the measured image.</span>
+      </div>
+      <div class="layer c">
+        <div><b>Unikernel &amp; glue</b><span class="lang">silo-os + 432 lines C</span></div>
+        <span><code>silo-os</code> minimal Lean runtime, EFI start-up, virtio-net, IPv4/TCP, TDX report and QGS quoting
+          (<code>Kernel/Quote.lean</code>), plus <code>boot/hw.c</code> claiming a second PCI device with a shared DMA
+          arena (up to 1 GiB; <code>gpu-boot</code> claims 256 MiB) and a direct 1 MiB register opening.</span>
+      </div>
+      <div class="layer c">
+        <div><b>Hardware underneath</b><span class="lang">Intel TDX + NVIDIA H100</span></div>
+        <span>Intel Xeon Gold 6526Y TDX trust domain on TDVF firmware; passed-through NVIDIA H100 NVL 94 GB running
+          NVIDIA-signed closed GSP firmware <code>570.144</code> (~52 MB compressed) in confidential mode.</span>
+      </div>
+    </div>
+  </section>
+
+  <section id="findings">
+    <div class="eyebrow">Engineering findings</div>
+    <h2>How confidential compute was brought up without NVIDIA's closed user-mode driver</h2>
+    <p class="wide">NVIDIA's open kernel modules cover the SPDM handshake and copy-engine key derivation, but leave
+      out compute launches in confidential mode. Six concrete findings closed the gap from first probe to 398 tok/s
+      with dual attestation.</p>
+    <div class="cards">
+      <div class="card">
+        <span class="when">01 · Mesa Hopper &amp; memory layout</span>
+        <h3>Two Mesa bugs and 100 → 423 tok/s</h3>
+        <p>Comparing NVIDIA's Hopper QMD v4 against Mesa <code>c9fd312</code> turned up two one-line bugs
+          (<code>trial/mesa-hopper.patch</code>): the job-kind field was left zero (queue instead of grid), and ISA 90
+          branch targets used the wrong encoding. Moving parameters, programs, and job descriptions from shared memory
+          into card memory — plus <code>vec4</code> loads and fused norm/reduction shaders — took generation from
+          100 tok/s to 423 tok/s.</p>
+      </div>
+      <div class="card">
+        <span class="when">02 · SPDM 1.1 &amp; AES-NI</span>
+        <h3>Encrypted GSP queues in ~1 ms per RPC</h3>
+        <p><code>Exchange.lean</code> speaks SPDM 1.1 over the card's mailbox, verifying the card's 2-cert chain
+          against NVIDIA's built-in GH100 Provisioner ICA, establishing P-384 session keys, encrypting every GSP RPC
+          slot, and pulling 64 signed measurements via <code>0x20800ad9</code>. Pure-Lean AES took 40 ms per 4 KiB RPC;
+          moving only the two inner loops into 125 lines of AES-NI/PCLMUL (<code>boot/cipher.c</code>) cut that to ~1 ms.</p>
+      </div>
+      <div class="card">
+        <span class="when">03 · GSP 570.144 disassembly</span>
+        <h3>Unlocking the enciphering copy engine (<code>0x20802a0d</code>)</h3>
+        <p>Allocating an enciphering <code>0xc86f</code> copy channel failed with status <code>0x40</code> and five
+          firmware asserts. Disassembling GSP 570.144 proved <code>bSupportEncryption</code> and CE key slots are only
+          initialized by <code>0x20802a0d</code> (<code>kceMapPceLceForCC</code>, 156 B) before <code>DERIVE_LCE_KEYS</code>
+          (<code>0x20800ae2</code>), while <code>errorNotifierMem</code> must remain in shared system memory. That
+          replaced the 300 ms stale-read wait with direct CE readout.</p>
+      </div>
+      <div class="card">
+        <span class="when">04 · GSP 570.144 disassembly</span>
+        <h3>Root-causing <code>0x20800afa</code> status <code>0x25</code></h3>
+        <p>Rewriting previously-touched card pages via <code>0x20800afa</code> failed with <code>0x25</code>
+          (<code>NV_ERR_INVALID_DATA</code>) and halted the firmware. Disassembly showed leaving
+          <code>cpuCacheAttrib = 0</code> mapped FB through GSP RISC-V's cached window without invalidating L1 D-cache
+          after DMA, so in-place GCM decryption read stale plaintext. Setting <code>cpuCacheAttrib = 1</code>
+          (<code>NV_MEMORY_UNCACHED</code>) for <code>ADDR_FBMEM</code> eliminated <code>0x25</code> entirely.</p>
+      </div>
+      <div class="card">
+        <span class="when">05 · Zero RPCs in the token hot loop</span>
+        <h3>Baked lists, <code>0x0010</code> forget, and batching</h3>
+        <p>Rewriting 8.2 KiB command lists and 28 <code>att_scores</code> QMDs per token would stall behind firmware
+          RPCs. Baking static <code>body</code>/<code>all</code> lists once in card memory, using global-only cache
+          invalidation (<code>0x0010</code>) on inner jobs, bucketing <code>att_scores</code> to 256 positions,
+          streaming weights via <code>Copier.send</code>, and batching up to 64/16 tokens via <code>Channel.runMany</code>
+          + inline <code>0x005c</code> writes brought CC mode to 353–398 tok/s.</p>
+      </div>
+      <div class="card">
+        <span class="when">06 · Dual attestation &amp; HPKE sealing</span>
+        <h3>Prompts and answers off the wire (<code>'k'</code> / <code>'e'</code>)</h3>
+        <p>At boot the guest draws an ephemeral X25519 key (<code>Platform.random 32</code>, never in <code>Nat</code>)
+          and attests it (<code>UNIMLKEY1</code>) alongside hashes of weights, tokenizer, <code>.fwimage</code>, GPU
+          cert chain, and signed measurements. Questions and replies travel inside silo-os's RFC 9180 <code>Tls.Hpke</code>
+          envelopes (<code>aad = challenge</code> on replies), and embedding the secret 32 B challenge in
+          <code>UNIMLANS2</code> keeps <code>REPORTDATA</code> hiding even for low-entropy answers.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="trust">
+    <div class="eyebrow">Verification &amp; Threat model</div>
+    <h2>What is verified, and what is still not checked</h2>
+    <p class="wide">The goal is to state plainly what the code proves today and where the gaps still are.
+      <a href="https://github.com/leanplusplus/uniml/blob/main/THREAT_MODEL.md">THREAT_MODEL.md</a> and
+      <a href="https://github.com/leanplusplus/uniml/blob/main/TODO.md">TODO.md</a> keep the full record.</p>
+
+    <div class="block">
+      <dl>
+        <dt>Run 78 evidence</dt>
+        <dd><code>cc-prove-try.sh 78</code> — both <code>'k'</code> and <code>'e'</code> TDX quotes (5,243 B each) verified to
+          <code>Intel SGX Root CA</code> for a non-debug TD; <code>RTMR1</code> matched <code>BOOTX64.EFI</code>
+          Authenticode SHA-384 (<code>79b1ff3a…b9c</code>); real H100 2-cert P-384 chain (<code>1,542 B</code>:
+          <code>GH100 A01 GSP BROM</code> → <code>GH100 A01 GSP FMC LF</code>) verified up to
+          <code>NVIDIA Device Identity CA</code>; 64-block SPDM P-384 signature (27 non-zero, SHA-384
+          <code>accc682b1d29f70c…</code>) and weights / tokenizer / <code>.fwimage</code> (<code>574c85de…5c28</code>)
+          hashes all held.</dd>
+        <dt>Unit &amp; tamper tests</dt>
+        <dd><code>lake exe model-check</code> (v1, v2, key, and HPKE cross-checked against Python),
+          <code>lake exe crypto-check</code>, and 221 OpenSSL RFC 9180 HPKE vectors (35 valid, 186 rejected). Live
+          tampering of H100 <code>gpu-chain</code>, <code>gpu-signed</code>, <code>gpu-signature</code>,
+          <code>--reply-key</code>, or passing <code>--require-cc</code> against ordinary-mode run 79 all failed as
+          expected. Raw <code>cc-prove-78.ans.txt</code> verified to carry zero plaintext prompt, answer, or statement.</dd>
+      </dl>
+    </div>
+
+    <div class="two" style="margin-top:22px">
+      <div>
+        <h3>What you trust</h3>
+        <ul class="plain">
+          <li><strong>Intel TDX</strong> — the processor, TDX module, TDVF firmware, and TD quoting enclave.</li>
+          <li><strong>The 2.3 MB Lean image</strong> — silo-os, the Lean GPU driver, <code>boot/hw.c</code>,
+            <code>boot/cipher.c</code>, and the thirteen embedded Mesa-compiled shaders (all covered by
+            <code>RTMR1</code>).</li>
+          <li><strong>NVIDIA's H100 &amp; closed GSP 570.144</strong> (~52 MB compressed) — hardware memory isolation
+            and firmware behavior in confidential mode, anchored by NVIDIA's Device Identity CA root.</li>
+          <li><strong>Offline build &amp; checker</strong> — the Lean/C toolchain, Mesa's compiler for the 13 shaders,
+            and Python <code>scripts/check-answer</code> + <code>check-quote.mjs</code> on the verifier's side.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>What is NOT checked or remains weak</h3>
+        <ul class="plain">
+          <li><strong>No default RIM comparison</strong> — the 64 signed H100 measurements are verified and
+            <code>--gpu-rim FILE</code> is supported (tested on synthetic records), but no published NVIDIA RIM file for
+            570.144 was compared.</li>
+          <li><strong>No cert revocation, dates, or serial pinning</strong> — OCSP/CRL, validity windows, and board-level
+            serial binding are not checked.</li>
+          <li><strong><code>MRTD</code> and <code>RTMR0</code></strong> — printed by <code>check-answer</code>, not yet
+            recomputed from <code>OVMF.fd</code>.</li>
+          <li><strong>Side channels &amp; metadata</strong> — wire lengths, token timing, doorbell writes, and the copy
+            channel's shared <code>errorNotifierMem</code> page are visible to the host; GPU side channels are unaddressed.</li>
+          <li><strong>Undocumented CC compute launch</strong> — our compute channel path works on firmware 570.144, but
+            NVIDIA does not document it and a future firmware could reject it.</li>
+          <li><strong>Limited test envelope &amp; unreviewed code</strong> — 1,400-token chunked prompts passed in CC
+            mode on Qwen3-0.6B (run 84), while Qwen3-4B contexts past position 228 (bucket resize at 256) have not yet
+            been run; nobody outside the project has reviewed the code.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="note"><strong>About the cleartext endpoints:</strong> <code>gpu-boot</code> keeps its test endpoints
+      (<code>'i'</code>, <code>'p'</code>, <code>'a'</code>) alongside sealed <code>'k'</code>/<code>'e'</code>, and
+      anyone who can reach port 5005 can start the card or ask questions. <code>gpu-boot</code> is a single-run trial
+      program, not a multi-tenant service.</div>
+  </section>
+
+  <section id="try">
+    <div class="eyebrow">Try it</div>
+    <h2>Build the guest and verify a sealed confidential answer</h2>
+    <p class="wide">Building and unit-checking need x86-64 Linux and Lean via
+      <a href="https://github.com/leanprover/elan">elan</a>. Booting on hardware requires an Intel TDX host with a
+      quoting service (<code>SILO_TDX_QGS</code>), TDVF firmware, and an NVIDIA H100 bound to <code>vfio-pci</code>.</p>
+<pre>git clone https://github.com/leanplusplus/uniml &amp;&amp; cd uniml
+lake build
+lake exe model-check &amp;&amp; lake exe crypto-check
+scripts/build-efi tdx gpu-boot     # .lake/build/efi/tdx/gpu-boot/BOOTX64.EFI (2.3 MB)</pre>
+
+    <p class="wide" style="margin-top:18px">Start the guest with the H100 passed through and the host quoting service
+      wired, then run the full sealed and dual-attested Q&amp;A flow (with the card flipped into confidential mode and
+      confidential first-stage images extracted by <code>scripts/cc-images</code>):</p>
+<pre># Terminal 1: boot the TDX guest with H100 + quoting service
+SILO_GPU=0000:0d:00.0 SILO_TDVF=/path/to/OVMF.fd \
+  SILO_TDX_QGS=/var/run/tdx-qgs/qgs.socket \
+  scripts/run-gpu gpu-boot
+
+# Terminal 2: load firmware/weights/tokenizer, verify 'k', then ask sealed 'e'
+CHALLENGE=$(head -c 32 /dev/urandom | xxd -p -c 64)
+UNIML_FMC=cc-fmc.bin UNIML_LOADER=cc-boot.bin \
+  UNIML_WEIGHTS=qwen3-0.6b.bf16 UNIML_TOKENS=tokens.bin \
+  UNIML_SEAL=1 UNIML_CHALLENGE="$CHALLENGE" UNIML_NEW=120 \
+  UNIML_PROVE="Explain in three sentences why the sky is blue." \
+  UNIML_IMAGE=.lake/build/efi/tdx/gpu-boot/BOOTX64.EFI \
+  UNIML_VERIFIER=.lake/packages/silo-os/evm/demo/check-quote.mjs \
+  UNIML_ANSWER_OUT=answer.txt UNIML_REPLY_KEY_OUT=reply.key \
+  scripts/send-firmware /lib/firmware/nvidia
+
+# Offline re-verification of the saved sealed answer and dual quotes
+scripts/check-answer "$CHALLENGE" 120 "Explain in three sentences why the sky is blue." answer.txt \
+  --require-cc --reply-key "$(cat reply.key)" \
+  --weights qwen3-0.6b.bf16 --tokens tokens.bin \
+  --firmware-gsp /lib/firmware/nvidia/ga102/gsp/gsp-570.144.bin.zst \
+  --image .lake/build/efi/tdx/gpu-boot/BOOTX64.EFI \
+  --quote-out answer.quote --verifier .lake/packages/silo-os/evm/demo/check-quote.mjs</pre>
+    <div class="card" style="margin-top:18px">
+      <span class="when">unimlOS Neural Desktop · 'k' &amp; 'o'</span>
+      <h3>Sandboxed GUI Apps, Neural Assistant &amp; Linux Terminal</h3>
+      <p>Once the guest is running with Qwen3-4B or Qwen3-0.6B weights and tokenizer loaded, start the untrusted HTTP
+        bridge (<code>scripts/os-server.py</code>, forwarding only <code>'k'</code>, <code>'e'</code>, <code>'o'</code>)
+        and open <a href="os.html"><code>os.html</code></a> for the windowed <code>unimlOS</code> desktop: synthesize
+        interactive HTML5 apps inside locked <code>sandbox="allow-scripts"</code> iframes with
+        <code>window.unimlOS.ask()</code> syscalls, talk to the Neural Assistant, or run a multi-turn Linux shell with
+        per-turn browser-side TDX + NVIDIA P-384 + HPKE verification. You can also run <code>scripts/os-shell.py</code>
+        in a terminal, or <code>scripts/launch-public-os.sh</code> to boot, load, and serve end-to-end in CC mode.</p>
+    </div>
+  </section>
+
+  <footer>
+    <p>uniml is licensed under AGPL-3.0, as <a href="https://github.com/posix4e/cluck">silo-os</a> is.
+      This page summarizes verified runs as of 3 December 2026; if anything here disagrees with
+      <a href="https://github.com/leanplusplus/uniml/blob/main/TODO.md">TODO.md</a> or
+      <a href="https://github.com/leanplusplus/uniml/blob/main/THREAT_MODEL.md">THREAT_MODEL.md</a>, the repository
+      records are authoritative.</p>
+  </footer>
+</main>
+</body>
+</html>

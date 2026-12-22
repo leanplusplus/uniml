@@ -1,0 +1,33 @@
+#version 450
+// Attention scores of the newest token against every cached position, before the softmax:
+// score(t, h) = q[head h] . k[position t, key head of h] / sqrt(128), for t = 0..pos.
+// Several query heads share one key head. One thread for each score: with H query heads launch
+// ((pos + 1) * H + 63) / 64 groups of 64, which for 16 heads is pos / 4 + 1. Thread i is head
+// i % H of position i / H. Threads past the last position do nothing.
+//
+// The scores are kept turned round, s[h * M + t] with M the positions the caches hold, so that
+// att_mix reads a run of positions of one head in one load.
+#ifdef NARROW
+#define F4 float
+#define LDF(a, i) vec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#else
+#define F4 vec4
+#define LDF(a, i) a[i]
+#endif
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };     // p[0]: the layer's first element in the key cache, p[1]: positions the caches hold, p[2]: values of k, p[3]: log2 of the query heads, p[4]: log2 of the query heads that share a key head
+layout(set = 0, binding = 1) readonly buffer G { uint g[]; };     // g[0]: pos
+layout(set = 0, binding = 2) readonly buffer Q { F4 q[]; };       // in: q, 128 for each head
+layout(set = 0, binding = 3) readonly buffer KC { F4 kc[]; };     // in: the key cache, [layer][position][value]
+layout(set = 0, binding = 4) writeonly buffer S { float s[]; };   // out: [head][position]
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  uint t = i >> p[3], h = i & ((1u << p[3]) - 1u);
+  if (t <= g[0]) {
+    uint qb = h * 32u;                                             // in groups of four values
+    uint kb = (p[0] + t * p[2]) / 4u + (h >> p[4]) * 32u;
+    vec4 a = vec4(0.0);
+    for (uint c = 0u; c < 32u; c++) a += LDF(q, qb + c) * LDF(kc, kb + c);
+    s[h * p[1] + t] = ((a.x + a.y) + (a.z + a.w)) * 0.08838834764831845;
+  }
+}

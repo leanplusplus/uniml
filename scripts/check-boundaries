@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Enforce layer import boundaries and zero external sibling-repo references in uniml."""
+from __future__ import annotations
+
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+FORBIDDEN_REF = "../" + "cluck"
+
+IMPORT_RE = re.compile(r"^\s*(?:public\s+|private\s+)?import\s+([A-Za-z0-9_.']+)")
+
+LAYER0_FILES = {
+    "Mini.lean",
+    "MiniPrint.lean",
+    "MiniTest.lean",
+    "MiniMapTest.lean",
+    "MiniStringTest.lean",
+    "MiniFuzz.lean",
+    "Runtime.lean",
+    "Proofs.lean",
+    "Platform.lean",
+    "Secret.lean",
+    "SelfTest.lean",
+    "RtTest.lean",
+    "BigTest.lean",
+    "BigTestMain.lean",
+}
+LAYER0_DIRS = ("Mini/", "Runtime/")
+LAYER0_FORBIDDEN = ("Kernel", "Fast", "Tls", "Demo", "Uniml")
+
+LAYER1_FILES = {
+    "Kernel.lean",
+    "KernelTest.lean",
+    "DriverTest.lean",
+    "VsockTest.lean",
+    "NsmTest.lean",
+    "NetTcpTest.lean",
+    "NetRouteTest.lean",
+    "NetDnsTest.lean",
+    "Demo.lean",
+    "DemoSim.lean",
+    "DemoTest.lean",
+    "SimTest.lean",
+    "OsMain.lean",
+    "TdxMain.lean",
+    "MkImage.lean",
+    "Ask.lean",
+    "Relay.lean",
+    "ProbeMain.lean",
+}
+LAYER1_DIRS = ("Kernel/", "Demo/")
+LAYER1_FORBIDDEN = ("Uniml", "Tls", "Fast")
+
+LAYER2_FILES = {
+    "Fast.lean",
+    "Tls.lean",
+    "TlsTest.lean",
+}
+LAYER2_DIRS = ("Fast/", "Tls/", "Uniml/Crypto/")
+LAYER2_FORBIDDEN = ("Kernel", "Uniml.Gpu", "Uniml.Model", "Uniml.Text")
+
+
+def matches_prefix(imp: str, prefix: str) -> bool:
+    return imp == prefix or imp.startswith(prefix + ".")
+
+
+def lean_imports(path: pathlib.Path) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        m = IMPORT_RE.match(line)
+        if m:
+            out.append((lineno, m.group(1)))
+    return out
+
+
+def check_refs(errors: list[str]) -> None:
+    lakefile = ROOT / "lakefile.lean"
+    text = lakefile.read_text(encoding="utf-8")
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if FORBIDDEN_REF in line:
+            errors.append(f"lakefile.lean:{lineno}: forbidden reference to {FORBIDDEN_REF}")
+        if "require" in line and "silo-os" in line:
+            errors.append(f"lakefile.lean:{lineno}: forbidden package require for silo-os")
+
+    scripts_dir = ROOT / "scripts"
+    for path in sorted(scripts_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        try:
+            content = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for lineno, line in enumerate(content.splitlines(), 1):
+            if FORBIDDEN_REF in line:
+                errors.append(f"{rel}:{lineno}: forbidden reference to {FORBIDDEN_REF}")
+
+
+def layer_of(rel: str) -> tuple[str, tuple[str, ...]] | None:
+    if rel in LAYER0_FILES or any(rel.startswith(d) for d in LAYER0_DIRS):
+        return ("Layer 0", LAYER0_FORBIDDEN)
+    if rel in LAYER1_FILES or any(rel.startswith(d) for d in LAYER1_DIRS):
+        return ("Layer 1", LAYER1_FORBIDDEN)
+    if rel in LAYER2_FILES or any(rel.startswith(d) for d in LAYER2_DIRS):
+        return ("Layer 2", LAYER2_FORBIDDEN)
+    return None
+
+
+def check_imports(errors: list[str]) -> int:
+    checked = 0
+    for path in sorted(ROOT.rglob("*.lean")):
+        rel_parts = path.relative_to(ROOT).parts
+        if rel_parts[0] in {".lake", ".git", "ct-audit-x86"}:
+            continue
+        rel = "/".join(rel_parts)
+        info = layer_of(rel)
+        if info is None:
+            continue
+        checked += 1
+        layer_name, forbidden = info
+        for lineno, imp in lean_imports(path):
+            for bad in forbidden:
+                if matches_prefix(imp, bad):
+                    errors.append(f"{rel}:{lineno}: {layer_name} must not import {imp} (forbidden prefix {bad})")
+    return checked
+
+
+def main() -> int:
+    errors: list[str] = []
+    check_refs(errors)
+    checked = check_imports(errors)
+    if errors:
+        for err in errors:
+            print(f"boundary-error: {err}", file=sys.stderr)
+        print(f"check-boundaries: FAILED ({len(errors)} violation(s))", file=sys.stderr)
+        return 1
+    print(f"check-boundaries: OK ({checked} Lean modules checked, zero forbidden refs or imports)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

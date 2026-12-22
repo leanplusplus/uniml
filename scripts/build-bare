@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# Builds an image that boots on a bare x86-64 machine (AWS Nitro Enclaves / PVH / Linux boot protocol).
+#
+#   scripts/build-bare hello          the boot stub with a few lines of C, no Lean (boot/tests/hello.c)
+#   scripts/build-bare faultcheck     the same, for scripts/check-protection (boot/tests/faultcheck.c)
+#   scripts/build-bare <executable>   a built Lean executable on the minimal runtime
+#
+# The result is the same image in two shapes, and scripts/run-qemu runs either:
+#   .lake/build/bare/<name>.elf       for a PVH loader, which reads ELF;
+#   .lake/build/bare/<name>.bzImage   for a Linux boot protocol loader, as a Nitro Enclave's is.
+#
+# Cross-build overrides on non-Linux-x86_64 hosts:
+#   SILO_LINUX_TOOLCHAIN, SILO_LLVM_BIN, SILO_CLANG, SILO_CLANG_INC, SILO_LD.
+set -euo pipefail
+
+os="$(cd "$(dirname "$0")/.." && pwd)"
+
+name="${1:?usage: scripts/build-bare hello | faultcheck | <executable>}"
+toolchain="$(lean --print-prefix)"
+out=".lake/build/bare"
+mkdir -p "$out/obj"
+
+cc="${SILO_CLANG:-$toolchain/bin/clang}"
+clang_inc="${SILO_CLANG_INC:-$toolchain/include/clang}"
+ld="${SILO_LD:-$toolchain/bin/ld.lld}"
+if [[ ! -x "$ld" ]]; then
+  if [[ -x "$toolchain/bin/ld64.lld" ]]; then
+    ln -sf "$toolchain/bin/ld64.lld" "$out/ld.lld"
+    ld="$out/ld.lld"
+  elif [[ -x "${SILO_LLVM_BIN:-}/ld64.lld" ]]; then
+    ln -sf "$SILO_LLVM_BIN/ld64.lld" "$out/ld.lld"
+    ld="$out/ld.lld"
+  fi
+fi
+
+# Freestanding x86-64, with only the compiler's own headers. No red zone, since exception stubs run on the
+# same stack; no stack protector, which wants thread-local storage that does not exist here.
+cflags=(--target=x86_64-unknown-none-elf -ffreestanding -nostdinc -isystem "$clang_inc"
+  -O2 -Wall -Wextra -Werror -fno-stack-protector -mno-red-zone -fno-pic -fdata-sections -ffunction-sections)
+
+objects=()
+compile() {
+  local source="$1"; shift
+  local named="$source"
+  case "$source" in /*) named="printed/$(basename "$source")" ;; esac
+  local object="$out/obj/$(echo "${named%.*}" | tr '/' '_').o"
+  case "$source" in
+    /*) "$cc" -c "${cflags[@]}" "$@" -o "$object" "$source" ;;
+    *) "$cc" -c "${cflags[@]}" "$@" -o "$object" "$os/$source" ;;
+  esac
+  objects+=("$object")
+}
+
+compile boot/linux.S
+compile boot/entry.S
+compile boot/early.c
+
+# The real mapping, printed from Mini/Map.lean. Not part of the runtime: the boot stub's, and in every image.
+printer=.lake/build/bin/mini-print
+[[ -x "$printer" ]] || printer="$os/.lake/build/bin/mini-print"
+[[ -x "$printer" ]] || { echo "build-bare: no mini-print (run: lake build mini-print)" >&2; exit 2; }
+mkdir -p "$out/boot-printed"
+"$printer" map > "$out/boot-printed/map.c"
+compile "$PWD/$out/boot-printed/map.c"
+
+# Makes a kernel image from the linked image and boot/setup.S, the latter built with the flags given.
+kernel_image() {
+  local setup="$1" image="$2"; shift 2
+  "$cc" -c --target=x86_64-unknown-none-elf -Wall -Werror "$@" -o "$out/obj/boot_$setup.o" "$os/boot/setup.S"
+  "$ld" -static -nostdlib --oformat binary -T "$os/boot/setup.ld" -o "$out/$setup.bin" "$out/obj/boot_$setup.o"
+  "$mkimage" "$out/$name.elf" "$out/$setup.bin" "$image" 2> "$out/$name.mkimage.txt" || {
+    cat "$out/$name.mkimage.txt" >&2
+    exit 2
+  }
+}
+
+# Links the image from `objects` and whatever else is passed, then makes the kernel image from it.
+finish() {
+  "$ld" -static -nostdlib --gc-sections --strip-all --orphan-handling=error -z max-page-size=0x1000 -T "$os/boot/link.ld" -o "$out/$name.elf" \
+    -Map="$out/$name.map" \
+    "${objects[@]}" "$@"
+  mkimage=.lake/build/bin/mkimage
+  [[ -x "$mkimage" ]] || mkimage="$os/.lake/build/bin/mkimage"
+  [[ -x "$mkimage" ]] || { echo "build-bare: no mkimage (run: lake build mkimage)" >&2; exit 2; }
+  kernel_image setup "$out/$name.bzImage"
+  kernel_image setup-long "$out/$name.long.bzImage" -DENTER_LONG
+  kernel_image setup-moved "$out/$name.moved.bzImage" -DMOVE_TO=0x3000000
+  kernel_image setup-onto "$out/$name.onto.bzImage" -DMOVE_TO=0x1010000
+  echo "$out/$name.elf"
+  echo "$out/$name.bzImage"
+  echo "$out/$name.long.bzImage"
+}
+
+# A program that is C alone lives in boot/tests/ under its own name.
+if [[ -f "$os/boot/tests/$name.c" ]]; then
+  compile "boot/tests/$name.c"
+  finish
+  exit 0
+fi
+
+rsp=".lake/build/bin/$name.rsp"
+[[ -f "$rsp" ]] || { echo "build-bare: no $rsp (run: lake build $name)" >&2; exit 2; }
+if [[ "$(uname -s)-$(uname -m)" == "Linux-x86_64" ]]; then
+  cross=""
+  lean_libs="$toolchain/lib/lean"
+else
+  version="$(lean --version | sed -E 's/.*version ([0-9.]+).*/\1/')"
+  cross="${SILO_LINUX_TOOLCHAIN:-$HOME/.elan/cross/lean-$version-linux}"
+  lean_libs="$cross/lib/lean"
+  [[ -f "$lean_libs/libInit.a" ]] || {
+    echo "build-bare: no x86-64 Linux build of Lean's Init and Std at $cross (set SILO_LINUX_TOOLCHAIN)" >&2
+    exit 2
+  }
+fi
+
+for source in "$os"/rt/*.c; do
+  source="${source#"$os"/}"
+  case "$source" in rt/platform_*.c) continue ;; esac
+  compile "$source" -I "$toolchain/include"
+done
+# What is printed from Mini/: the allocator, freeing, big numbers, arrays, strings, hashes, and constant-time secret helpers.
+"$os/scripts/print-runtime" "$out/printed"
+for source in "$PWD/$out"/printed/*.c; do
+  compile "$source" -I "$toolchain/include" -I "$os/rt"
+done
+compile rt/bare/platform.c -I "$toolchain/include"
+compile rt/bare/hw.c -I "$toolchain/include"
+compile rt/bare/checks.c -I "$toolchain/include"
+compile rt/bare/libc.c -fno-builtin
+
+# The program's own compiled Lean, from Lake's link line, without hosted platform objects.
+lean_objects=()
+lean_sources=()
+while IFS= read -r line; do
+  arg="${line#\"}"
+  arg="${arg%\"}"
+  case "$arg" in
+    */rt/platform_*.o|*/rt/efi_*.o|*/rt/second_*.o|*/rt/cipher_*.o|*/rt/hosted/*.o|*/printed/secret.o) ;;
+    *.c.o.export)
+      lean_sources+=("${arg%.o.export}")
+      if [[ -z "$cross" ]]; then
+        lean_objects+=("$arg")
+      else
+        source="${arg%.o.export}"
+        object="$out/obj/lean_$(echo "${source#"$PWD"/}" | tr '/' '_').o"
+        "$cc" -c --target=x86_64-unknown-none-elf -ffreestanding -nostdinc -isystem "$clang_inc" \
+          -I "$toolchain/include" -O2 -DNDEBUG -mno-implicit-float -fno-vectorize -fno-slp-vectorize \
+          -fno-stack-protector -fno-pic -fdata-sections -ffunction-sections \
+          -w -o "$object" "$source"
+        lean_objects+=("$object")
+      fi ;;
+  esac
+done < "$rsp"
+
+has_secrets="0"
+keep_syms=()
+if [[ -x "$toolchain/bin/lean-bincheck" ]]; then
+  while IFS= read -r sym; do
+    if [[ -n "$sym" ]]; then
+      has_secrets="1"
+      keep_syms+=(-u "$sym")
+    fi
+  done < <(python3 - "$PWD/$out/$name.secret.json" "${lean_sources[@]}" <<'PY'
+import json, pathlib, sys
+out_path = pathlib.Path(sys.argv[1])
+funcs = []
+seen = set()
+for src in sys.argv[2:]:
+    mf = pathlib.Path(src + ".secret.json")
+    if not mf.is_file():
+        continue
+    data = json.loads(mf.read_text(encoding="utf-8"))
+    for entry in data.get("symbols", []):
+        sym = entry.get("symbol") or entry.get("name")
+        if sym and sym not in seen:
+            seen.add(sym)
+            funcs.append(entry)
+if funcs:
+    out_path.write_text(json.dumps({"symbols": funcs}, indent=2) + "\n", encoding="utf-8")
+    for entry in funcs:
+        print(entry.get("symbol") or entry.get("name"))
+PY
+)
+fi
+
+# Lean's library is started for running only, and the parts of it that only the compiler uses stay out
+# of the image (scripts/runtime-start). The program is linked whole first, for the check that nothing
+# the image runs is left unmade by that; an image that fails it is removed.
+libraries=(--start-group "$lean_libs/libInit.a" "$lean_libs/libStd.a" --end-group)
+"$ld" -static -nostdlib --gc-sections --strip-all --orphan-handling=error -z max-page-size=0x1000 -T "$os/boot/link.ld" \
+  ${keep_syms[@]+"${keep_syms[@]}"} \
+  -o "$out/$name.whole.elf" -Map="$out/$name.whole.map" "${objects[@]}" "${lean_objects[@]}" "${libraries[@]}"
+if [[ -x "$toolchain/bin/lean-bincheck" && "$has_secrets" == "1" ]]; then
+  "$ld" -static -nostdlib --gc-sections --orphan-handling=error -z max-page-size=0x1000 -T "$os/boot/link.ld" \
+    ${keep_syms[@]+"${keep_syms[@]}"} \
+    -o "$out/$name.audit.elf" "${objects[@]}" "${lean_objects[@]}" "${libraries[@]}"
+  "$toolchain/bin/lean-bincheck" sail-audit --strict --binary "$out/$name.audit.elf" --manifest "$out/$name.secret.json"
+  rm -f "$out/$name.audit.elf"
+fi
+rm -f "$out/$name.whole.elf"
+start=()
+while IFS= read -r arg; do start+=("$arg"); done < <(python3 "$os/scripts/runtime-start" "$PWD/$out/start-$name.c" "${lean_sources[@]}")
+[[ ${#start[@]} -gt 0 ]] || exit 1
+compile "$PWD/$out/start-$name.c" -I "$toolchain/include"
+finish "${start[@]}" "${lean_objects[@]}" "${libraries[@]}" > "$out/$name.made.txt"
+python3 "$os/scripts/runtime-start" --check "$out/$name.whole.map" "$out/$name.map" || {
+  rm -f "$out/$name.elf" "$out/$name".*bzImage "$out/$name.bzImage"
+  exit 1
+}
+cat "$out/$name.made.txt"

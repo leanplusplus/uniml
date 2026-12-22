@@ -1,0 +1,96 @@
+#version 450
+// A matrix times a vector, as far as PARTS partial sums for each row. The matrix is bf16 in the
+// weights file, row after row. PARTS threads share a row. Thread s of row r takes every PARTS-th
+// group of four words of the row, starting at group s, and writes its sum to part[r * PARTS + s].
+// The next launch adds a row's parts up.
+//
+// This source is compiled three times (build.sh):
+//   matvec_n   QUADS=128 PARTS=16 NORM   a row of 1024 weights: q, k, v; the MLP's first half; the logits
+//   matvec_o   QUADS=256 PARTS=32        a row of 2048 weights: o_proj
+//   matvec_d   QUADS=384 PARTS=32        a row of 3072 weights: down_proj
+// QUADS is the columns / 8: four words hold eight weights. QUADS / PARTS is how many loads of
+// weights a thread makes, one after another, and they are what a launch waits for: 8, 8 and 12.
+// Fewer parts make the wait longer, more parts make the next launch's sums longer.
+// QUADS / PARTS must be even: a thread asks for two loads of weights at a time. With -DONE it
+// asks for one at a time, which measured slower when the weights are not near at hand.
+//
+// Thread t is row t / PARTS, part t % PARTS. Launch rows * PARTS / 256 groups of 256.
+//
+// With NORM the launch also does the first half of the RMSNorm of the vector it was given. The
+// vector comes in already times the norm's gains (x_add and embed write it so), and the matvec
+// is linear, so the one number the norm divides by can be applied to the row sums afterwards.
+// That number needs the squares of the plain hidden state added up. Thirty-two threads past the
+// last row do it: launch ONE MORE GROUP, and thread j of it adds up the squares of p[2] * 4
+// values. The launch that adds the row's parts up adds these 32 up too.
+//
+// Why threads share a row at all: one thread going along a whole row takes as long as the row is
+// wide while the card sits idle. Why they take turns four words at a time: the threads the card
+// runs in step then read words side by side, which costs it few fetches.
+//
+// U4 and F4: see README.md, "Wide loads". With -DNARROW the arrays are of uint and float and
+// every load is of one word. The sums are the same.
+#ifdef NARROW
+#define U4 uint
+#define F4 float
+#define LDU(a, i) uvec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#define LDF(a, i) vec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#else
+#define U4 uvec4
+#define F4 vec4
+#define LDU(a, i) a[i]
+#define LDF(a, i) a[i]
+#endif
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { U4 w[]; };           // the flat weights file
+layout(set = 0, binding = 1) readonly buffer P { uint p[]; };         // p[0]: word offset of the matrix, p[1]: rows, p[2] (NORM): hidden size / 128
+layout(set = 0, binding = 2) readonly buffer V { F4 v[]; };           // in: one value for each column
+layout(set = 0, binding = 3) writeonly buffer PART { float part[]; }; // out: PARTS values for each row
+#ifdef NORM
+layout(set = 0, binding = 4) readonly buffer X { F4 x[]; };           // in: the hidden state
+layout(set = 0, binding = 5) writeonly buffer SS { float ss[]; };     // out: its squares, added up in 32 parts
+#endif
+
+float lo(uint u) { return uintBitsToFloat(u << 16); }          // the earlier weight of a word
+float hi(uint u) { return uintBitsToFloat(u & 0xffff0000u); }  // the later one
+
+void main() {
+  uint t = gl_GlobalInvocationID.x;
+  uint s = t % uint(PARTS), r = t / uint(PARTS);
+#ifdef NORM
+  if (r >= p[1]) {
+    uint j = t - p[1] * uint(PARTS);
+    if (j < 32u) {
+      vec4 e = vec4(0.0);
+      uint n = p[2];
+      for (uint c = 0u; c < n; c++) {
+        vec4 a = LDF(x, j * n + c);
+        e += a * a;
+      }
+      ss[j] = (e.x + e.y) + (e.z + e.w);
+    }
+    return;
+  }
+#endif
+  uint qb = (p[0] >> 2) + r * uint(QUADS) + s;   // the thread's first group of four words
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+// One turn: the four words u are group c of the row, columns 8 c .. 8 c + 7.
+#define TURN(u, c) { vec4 xa = LDF(v, 2u * (c)), xb = LDF(v, 2u * (c) + 1u); \
+    a0 += lo(u.x) * xa.x; a1 += hi(u.x) * xa.y; a2 += lo(u.y) * xa.z; a3 += hi(u.y) * xa.w; \
+    a4 += lo(u.z) * xb.x; a5 += hi(u.z) * xb.y; a6 += lo(u.w) * xb.z; a7 += hi(u.w) * xb.w; }
+#ifdef ONE
+  for (uint k = 0u; k < uint(QUADS / PARTS); k++) {
+    uvec4 u = LDU(w, qb + k * uint(PARTS));
+    TURN(u, s + k * uint(PARTS))
+  }
+#else
+  // Two turns' weights are asked for before either is used, so the two waits for memory overlap.
+  // The additions are in the same order as one turn at a time.
+  for (uint k = 0u; k < uint(QUADS / PARTS); k += 2u) {
+    uvec4 u = LDU(w, qb + k * uint(PARTS));
+    uvec4 u2 = LDU(w, qb + (k + 1u) * uint(PARTS));
+    TURN(u, s + k * uint(PARTS))
+    TURN(u2, s + (k + 1u) * uint(PARTS))
+  }
+#endif
+  part[r * uint(PARTS) + s] = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}

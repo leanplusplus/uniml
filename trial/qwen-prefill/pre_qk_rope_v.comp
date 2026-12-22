@@ -1,0 +1,56 @@
+#version 450
+// Batched Q/K per-head RMSNorm + RoPE and V transpose-copy into VC for prefill (1 <= n <= 64).
+// Matches trial/qwen-fast/sum_norm.comp (VC layout) and qk_rope.comp (Q/KC norm + RoPE) bit-for-bit.
+//
+// Parameters:
+//   p[0]: qNormOff (32-bit word offset inside bound layer weights)
+//   p[1]: kNormOff (32-bit word offset inside bound layer weights)
+//   p[2]: c = layer * most * kDim (element offset in both KC and VC)
+//   p[3]: qDim = qHeads * 128
+//   p[4]: kDim = kvHeads * 128
+//   p[5]: most (positions capacity of caches, multiple of 4, <= 8192)
+// Launch n * (qDim + 2 * kDim) / 64 groups of 64.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };        // layer weights base (wLayer l)
+layout(set = 0, binding = 1) readonly buffer P { uint p[]; };        // p[0..5] as above
+layout(set = 0, binding = 2) readonly buffer CTRL { uint ctrl[]; };  // ctrl[0]: basePos, ctrl[1]: n, ctrl[16..79]: turns
+layout(set = 0, binding = 3) readonly buffer QKV { vec4 qkv[]; };    // in: [n, qDim + 2 * kDim]
+layout(set = 0, binding = 4) writeonly buffer Q { float q[]; };      // out: [n, qDim]
+layout(set = 0, binding = 5) writeonly buffer KC { float kc[]; };    // out: [layer][pos][kDim]
+layout(set = 0, binding = 6) writeonly buffer VC { float vc[]; };    // out: [layer][kDim][pos]
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint qDim = p[3];
+  uint kDim = p[4];
+  uint qkvDim = qDim + 2u * kDim;
+  uint n = ctrl[1];
+  if (idx >= n * qkvDim) return;
+  uint t = idx / qkvDim;
+  uint i = idx - t * qkvDim;
+  uint pos = ctrl[0] + t;
+
+  if (i >= qDim + kDim) {
+    uint vi = i - (qDim + kDim);
+    vc[p[2] + vi * p[5] + pos] = qkv[(t * qkvDim + i) >> 2][i & 3u];
+    return;
+  }
+
+  uint d = i & 127u;
+  uint hq = (t * qkvDim + (i & ~127u)) >> 2;
+  vec4 s = vec4(0.0);
+  for (uint c = 0u; c < 32u; c++) {
+    vec4 v = qkv[hq + c];
+    s += v * v;
+  }
+  float r = inversesqrt(((s.x + s.y) + (s.z + s.w)) * (1.0 / 128.0) + 1e-6);
+  uint d2 = d ^ 64u;
+  uint goff = i < qDim ? p[0] : p[1];
+  uint ua = w[goff + (d >> 1)], ub = w[goff + (d2 >> 1)];
+  float a = qkv[hq + (d >> 2)][d & 3u] * r * uintBitsToFloat((ua >> ((d & 1u) * 16u)) << 16);
+  float b = qkv[hq + (d2 >> 2)][d2 & 3u] * r * uintBitsToFloat((ub >> ((d2 & 1u) * 16u)) << 16);
+  float ang = float(int(pos * ctrl[16u + (d & 63u)])) * (6.283185307179586 / 4294967296.0);
+  float co = cos(ang), si = sin(ang);
+  float o = d < 64u ? a * co - b * si : a * co + b * si;
+  if (i < qDim) q[t * qDim + i] = o;
+  else kc[p[2] + pos * kDim + (i - qDim)] = o;
+}

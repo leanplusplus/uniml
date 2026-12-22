@@ -1,0 +1,80 @@
+#version 450
+// A matvec variant for bench.c. One source, cut by macros given to the compiler:
+//   LOCAL   threads in a group
+//   PARTS   threads that share a row (a power of two)
+//   QUADS   groups of four words in a row (columns / 8)
+//   WIDE    0: single loads. 1: single loads written so the compiler can join four. 2: vec4 arrays.
+//   EXTRA   1: threads past the last row add up squares of X2 instead (the norm's sums)
+//   DYN     1: the number of loads a thread makes comes from p[2], not from QUADS / PARTS
+// Thread t is part t % PARTS of row t / PARTS. It takes quads s, s + PARTS, ... of its row and
+// writes its sum to part[row * PARTS + s]. p[0]: word offset of the matrix. p[1]: rows.
+layout(local_size_x = LOCAL) in;
+#if WIDE == 2
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w[]; };
+layout(set = 0, binding = 2) readonly buffer X { vec4 x[]; };
+#else
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 2) readonly buffer X { float x[]; };
+#endif
+layout(set = 0, binding = 1) readonly buffer P { uint p[]; };
+layout(set = 0, binding = 3) writeonly buffer PART { float part[]; };
+#if EXTRA == 1
+layout(set = 0, binding = 4) readonly buffer X2 { float x2[]; };
+layout(set = 0, binding = 5) writeonly buffer SS { float ss[]; };
+#endif
+
+float lo(uint u) { return uintBitsToFloat(u << 16); }
+float hi(uint u) { return uintBitsToFloat(u & 0xffff0000u); }
+
+void main() {
+  uint t = gl_GlobalInvocationID.x;
+  uint s = t % uint(PARTS), r = t / uint(PARTS);
+#if EXTRA == 1
+  if (r >= p[1]) {
+    // 32 threads, 32 values each.
+    uint j = t - p[1] * uint(PARTS);
+    if (j < 32u) {
+      float e0 = 0.0, e1 = 0.0, e2 = 0.0, e3 = 0.0;
+      for (uint c = 0u; c < 8u; c++) {
+        uint ci = ((j * 8u + c) & 0xffffu) << 2;
+        float v0 = x2[ci], v1 = x2[ci + 1u], v2 = x2[ci + 2u], v3 = x2[ci + 3u];
+        e0 += v0 * v0; e1 += v1 * v1; e2 += v2 * v2; e3 += v3 * v3;
+      }
+      ss[j] = (e0 + e1) + (e2 + e3);
+    }
+    return;
+  }
+#endif
+  uint qb = (p[0] >> 2) + r * uint(QUADS) + s;
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+#ifdef DYN
+  uint turns = p[2];
+#else
+  uint turns = uint(QUADS / PARTS);
+#endif
+  for (uint k = 0u; k < turns; k++) {
+    uint q = qb + k * uint(PARTS);
+    uint c = s + k * uint(PARTS);
+#if WIDE == 2
+    uvec4 u = w[q];
+    vec4 xa = x[2u * c], xb = x[2u * c + 1u];
+#elif WIDE == 1
+    uint qi = (q & 0x0fffffffu) << 2;
+    uvec4 u = uvec4(w[qi], w[qi + 1u], w[qi + 2u], w[qi + 3u]);
+    uint ci = (c & 0xffffu) << 3;
+    vec4 xa = vec4(x[ci], x[ci + 1u], x[ci + 2u], x[ci + 3u]);
+    vec4 xb = vec4(x[ci + 4u], x[ci + 5u], x[ci + 6u], x[ci + 7u]);
+#else
+    uint qi = q * 4u;
+    uvec4 u = uvec4(w[qi], w[qi + 1u], w[qi + 2u], w[qi + 3u]);
+    uint ci = c * 8u;
+    vec4 xa = vec4(x[ci], x[ci + 1u], x[ci + 2u], x[ci + 3u]);
+    vec4 xb = vec4(x[ci + 4u], x[ci + 5u], x[ci + 6u], x[ci + 7u]);
+#endif
+    a0 += lo(u.x) * xa.x; a1 += hi(u.x) * xa.y;
+    a2 += lo(u.y) * xa.z; a3 += hi(u.y) * xa.w;
+    a4 += lo(u.z) * xb.x; a5 += hi(u.z) * xb.y;
+    a6 += lo(u.w) * xb.z; a7 += hi(u.w) * xb.w;
+  }
+  part[r * uint(PARTS) + s] = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}

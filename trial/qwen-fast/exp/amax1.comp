@@ -1,0 +1,30 @@
+#version 450
+// First level of the token pick, a variant for bench.c. Thread j takes rows BLOCK j ..
+// BLOCK j + BLOCK - 1 of the logits matvec, adds up each row's PARTS partial sums, and writes the
+// largest and its row. Threads past the last row write the lowest float.
+// p[0]: rows. p[1], p[2]: rows never picked.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };
+layout(set = 0, binding = 1) readonly buffer PART { float part[]; };
+layout(set = 0, binding = 2) writeonly buffer BV { float bv[]; };
+layout(set = 0, binding = 3) writeonly buffer BI { uint bi[]; };
+void main() {
+  uint j = gl_GlobalInvocationID.x;
+  uint lo = j * uint(BLOCK);
+  float best = -3.4028234e38;
+  uint at = 0u;
+  if (lo < p[0]) {
+    for (uint k = 0u; k < uint(BLOCK); k++) {
+      uint row = lo + k;
+      vec4 acc = vec4(0.0);
+      for (uint c = 0u; c < uint(PARTS / 4); c++) {
+        uint i = ((row * uint(PARTS / 4) + c) & 0x0fffffffu) << 2;
+        acc += vec4(part[i], part[i + 1u], part[i + 2u], part[i + 3u]);
+      }
+      float v = (acc.x + acc.y) + (acc.z + acc.w);
+      if (v > best && row != p[1] && row != p[2]) { best = v; at = row; }
+    }
+  }
+  bv[j] = best;
+  bi[j] = at;
+}

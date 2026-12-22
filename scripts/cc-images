@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Takes the two images a confidential start needs out of NVIDIA's published driver source, and
+writes them as files of the two kinds scripts/send-firmware already sends.
+
+    scripts/cc-images SOURCE-TREE OUT-DIR
+
+SOURCE-TREE is a checkout of NVIDIA's open-gpu-kernel-modules at the release whose firmware is
+started (570.144). In confidential mode the card's security processor wants a first-stage image
+of its own, and the boot image is another too. Linux distributions do not ship either as a file:
+the driver carries them as arrays of bytes in generated C files. This reads the arrays
+(trial/cc/README.md, 1.5) and writes
+
+    OUT-DIR/cc-fmc.bin    the first-stage image with its hash, public key and signature, laid out
+                          as the ordinary one is in its file (a small ELF file of named sections)
+    OUT-DIR/cc-boot.bin   the boot image with its description, laid out as the ordinary boot
+                          loader's file is
+
+The bytes are NVIDIA's and signed; the card checks them. Nothing here does.
+"""
+import os
+import re
+import struct
+import sys
+import zlib
+
+GENERATED = "src/nvidia/generated"
+
+
+def array(tree, archive, entry):
+    """The bytes of one entry of one archive, inflated if the file says it is compressed."""
+    path = os.path.join(tree, GENERATED, f"g_bindata_kgspGetBinArchive{archive}_GH100.c")
+    with open(path) as f:
+        text = f.read()
+    name = f"kgspBinArchive{archive}_GH100_{entry}_data"
+    at = text.find(f"NvU8 {name}[]")
+    if at < 0:
+        sys.exit(f"cc-images: no {name} in {path}")
+    comment = text[text.rfind("#if defined(BINDATA_INCLUDE_DATA)", 0, at):at]
+    size = int(re.search(r"DATA SIZE \(bytes\): (\d+)", comment).group(1))
+    packed = "COMPRESSION: YES" in comment
+    body = text[text.index("{", at) + 1:text.index("};", at)]
+    data = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", body))
+    if packed:
+        data = zlib.decompressobj(-15).decompress(data)
+    if len(data) != size:
+        sys.exit(f"cc-images: {name} is {len(data)} bytes, and the file says {size}")
+    return data
+
+
+def fmc_file(image, digest, key, signature):
+    """A 32-bit ELF file of six sections: none, the names, and the four parts."""
+    header = bytes([0x7f, 0x45, 0x4c, 0x46, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    52, 0, 0, 0, 0, 0, 0, 0, 52, 0, 0, 0, 0, 0, 40, 0, 6, 0, 1, 0])
+    parts = [("hash", digest), ("publickey", key), ("signature", signature), ("image", image)]
+    names = b"\0.shstrtab\0"
+    where = {}
+    for name, _ in parts:
+        where[name] = len(names)
+        names += name.encode() + b"\0"
+    at = 52 + 6 * 40
+    sections = [bytes(40), struct.pack("<10I", 1, 3, 0x20, 0, at, len(names), 0, 0, 1, 0)]
+    body = names
+    at += len(names)
+    for name, data in parts:
+        # The eighth word is a checksum in the ordinary file; zero says there is none.
+        sections.append(struct.pack("<10I", where[name], 1, 0xfff00102, 0, at, len(data), 0, 0, 1, 0))
+        body += data
+        at += len(data)
+    return header + b"".join(sections) + body
+
+
+def boot_file(image, description):
+    """The header the ordinary boot loader's file has: a mark, where the description is, where the
+    image is and how long."""
+    if len(description) != 84:
+        sys.exit("cc-images: the boot image's description is not 84 bytes")
+    header = struct.pack("<6I", 0x10de, 1, 24 + 84 + len(image), 24, 24 + 84, len(image))
+    return header + description + image
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    tree, out = sys.argv[1], sys.argv[2]
+    os.makedirs(out, exist_ok=True)
+    first = "GspRmCcFmcGfwProdSigned"
+    fmc = fmc_file(array(tree, first, "ucode_image"), array(tree, first, "ucode_hash"),
+                   array(tree, first, "ucode_pkey"), array(tree, first, "ucode_sig"))
+    boot = boot_file(array(tree, "ConcatenatedFMC", "ucode_image_prod"),
+                     array(tree, "ConcatenatedFMCDesc", "ucode_desc_prod"))
+    for name, data in (("cc-fmc.bin", fmc), ("cc-boot.bin", boot)):
+        with open(os.path.join(out, name), "wb") as f:
+            f.write(data)
+        print(f"{name}: {len(data)} bytes")
+    words = struct.unpack("<21I", boot[24:108])
+    print(f"boot image: code at {words[12]:#x}, data at {words[10]:#x}, manifest at {words[8]:#x}, version number {words[7]}")
+
+
+if __name__ == "__main__":
+    main()

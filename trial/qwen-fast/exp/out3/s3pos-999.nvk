@@ -1,0 +1,10 @@
+device: NVIDIA H100 NVL (NVK GH100)
+att_mix_c4                       128 groups  least    35.49  middle    35.72 microseconds
+att_join_c4                       32 groups  least     2.40  middle     2.43 microseconds  ATT[0..2048]: sum 0.539457982, of sizes 34.0910468
+att_mix_c4 | att_join_c4          32 groups  least    37.49  middle    37.54 microseconds  ATT[0..2048]: sum 0.539457982, of sizes 34.0910468
+att_mix_c8                       256 groups  least    17.12  middle    17.18 microseconds
+att_join_c8                       32 groups  least     2.91  middle     2.97 microseconds  ATT[0..2048]: sum 0.539458026, of sizes 34.091048
+att_mix_c8 | att_join_c8          32 groups  least    19.64  middle    19.66 microseconds  ATT[0..2048]: sum 0.539458026, of sizes 34.091048
+att_mix_c16                      512 groups  least    10.85  middle    10.89 microseconds
+att_join_c16                      32 groups  least     3.60  middle     3.64 microseconds  ATT[0..2048]: sum 0.539458001, of sizes 34.091048
+att_mix_c16 | att_join_c16        32 groups  least    14.30  middle    14.33 microseconds  ATT[0..2048]: sum 0.539458001, of sizes 34.091048

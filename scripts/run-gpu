@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Run an EFI image in a trust domain with a PCI card of the host's passed through to it (a graphics
+# card, for the programs that look for one), and a virtio network card beside it as the unikernel's
+# scripts/run-efi gives. The card must be bound to vfio-pci on the host and its group open to this user.
+#
+#   SILO_GPU=0000:0d:00.0 SILO_TDVF=/path/to/OVMF.fd scripts/run-gpu gpu-probe
+#
+# The card is the host's hardware: what the guest sends it and what it answers cross memory the host
+# can read. Nothing here makes that private.
+set -euo pipefail
+usage='usage: SILO_GPU=0000:bb:dd.f SILO_TDVF=OVMF.fd scripts/run-gpu executable'
+[[ $# == 1 && -n "${SILO_GPU:-}" ]] || { echo "$usage" >&2; exit 2; }
+name=$1
+[[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "run-gpu: invalid executable name" >&2; exit 2; }
+qemu=${SILO_QEMU:-qemu-system-x86_64}
+root=$(cd "$(dirname "$0")/.." && pwd)
+card=$SILO_GPU
+[[ "$card" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || { echo "run-gpu: SILO_GPU is not a PCI address" >&2; exit 2; }
+[[ "$(readlink "/sys/bus/pci/devices/$card/driver" 2>/dev/null)" == */vfio-pci ]] || {
+  echo "run-gpu: $card is not bound to vfio-pci" >&2; exit 2; }
+[[ "$(uname -s)-$(uname -m)" == Linux-x86_64 && -r /dev/kvm && -w /dev/kvm ]] || {
+  echo 'run-gpu: needs an Intel TDX-enabled x86-64 Linux KVM host' >&2; exit 2; }
+# The trust domain's firmware: Intel's TDVF built as the unikernel's TDX.md says (in the cluck repository).
+tdvf=${SILO_TDVF:-}
+[[ -r "$tdvf" ]] || { echo 'run-gpu: set SILO_TDVF to the combined TDVF image (OVMF.fd)' >&2; exit 2; }
+for base in "$PWD" "$root"; do
+  out="$base/.lake/build/efi/tdx/$name"
+  [[ -r "$out/BOOTX64.EFI" ]] && break
+done
+[[ -r "$out/BOOTX64.EFI" ]] || { echo "run-gpu: build the image with scripts/build-efi tdx $name first" >&2; exit 2; }
+port=${SILO_HOST_PORT:-5035}
+memory=${SILO_MEMORY:-2G}
+# How much room the firmware leaves above 4 GiB for cards' address ranges, in MiB. A card with a
+# 128 GiB range wants more than the firmware's usual 32 GiB.
+window=${SILO_MMIO64_MB:-262144}
+esp=$(mktemp -d "${TMPDIR:-/tmp}/silo-esp.XXXXXXXX")
+child=''
+cleanup() {
+  if [[ -n "$child" ]]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi
+  rm -rf -- "$esp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -p "$esp/EFI/BOOT"
+cp "$out/BOOTX64.EFI" "$esp/EFI/BOOT/BOOTX64.EFI"
+devices=disable-legacy=on,iommu_platform=on
+extra_blk=()
+if [[ -n "${UNIML_WEIGHTS_DISK:-}" ]]; then
+  [[ -r "$UNIML_WEIGHTS_DISK" ]] || { echo "run-gpu: UNIML_WEIGHTS_DISK not readable: $UNIML_WEIGHTS_DISK" >&2; exit 1; }
+  extra_blk+=(-drive "if=none,id=w0,format=raw,readonly=on,file=$UNIML_WEIGHTS_DISK"
+              -device "virtio-blk-pci,drive=w0,$devices")
+fi
+if [[ -n "${UNIML_SMALL_WEIGHTS_DISK:-}" ]]; then
+  [[ -r "$UNIML_SMALL_WEIGHTS_DISK" ]] || { echo "run-gpu: UNIML_SMALL_WEIGHTS_DISK not readable: $UNIML_SMALL_WEIGHTS_DISK" >&2; exit 1; }
+  extra_blk+=(-drive "if=none,id=w1,format=raw,readonly=on,file=$UNIML_SMALL_WEIGHTS_DISK"
+              -device "virtio-blk-pci,drive=w1,$devices")
+fi
+# SILO_TDX_QGS: the socket of a quoting service on this machine (Intel's QGS), which QEMU then goes to
+# when the guest itself asks the host for a quote. Without it such a request is refused.
+domain='tdx-guest,id=tdx0'
+[[ -n "${SILO_TDX_QGS:-}" ]] &&
+  domain='{"qom-type":"tdx-guest","id":"tdx0","quote-generation-socket":{"type":"unix","path":"'"$SILO_TDX_QGS"'"}}'
+"$qemu" -machine q35,kernel-irqchip=split,confidential-guest-support=tdx0 -accel kvm -cpu host \
+  -object "$domain" -bios "$tdvf" \
+  -fw_cfg "name=opt/ovmf/X-PciMmio64Mb,string=$window" \
+  -nodefaults -m "$memory" -smp 1 -display none -monitor none -serial stdio -no-reboot \
+  -drive "if=none,id=esp,format=raw,readonly=on,file=fat:$esp" \
+  -device "virtio-blk-pci,drive=esp,$devices,bootindex=1" \
+  ${extra_blk[@]+"${extra_blk[@]}"} \
+  -netdev "user,id=net0,ipv4=on,ipv6=on,hostfwd=tcp:127.0.0.1:$port-10.0.2.15:5005" \
+  -device "virtio-net-pci,netdev=net0,$devices,romfile=" \
+  -device pcie-root-port,id=gpu-port,bus=pcie.0,chassis=1 \
+  -device "vfio-pci,host=$card,bus=gpu-port,romfile=" </dev/null &
+child=$!
+wait "$child"
+child=''

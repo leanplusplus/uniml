@@ -1,0 +1,37 @@
+#version 450
+// The attention mix, second half: puts the eight chunks of each value together.
+// att_mix left for each chunk c its largest score m_c and the two sums den_c and num_c of a
+// softmax taken with that m_c. With m the largest of the m_c, the value is
+//   sum(num_c * exp(m_c - m)) / sum(den_c * exp(m_c - m)).
+// A chunk that had no positions has the lowest float for m_c, so its weight comes out as 0.
+//
+// Bindings: MX the chunks (four numbers a chunk, eight chunks a value), A the result.
+// No parameters. One thread for each value: 32 groups of 64 for 2048 values.
+//
+// With NARROW defined the buffer is a plain float array and every load is one word.
+#ifdef NARROW
+#define F4 float
+#define LDF(a, i) vec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#else
+#define F4 vec4
+#define LDF(a, i) a[i]
+#endif
+#ifndef CHUNKS
+#define CHUNKS 8
+#endif
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer MX { F4 mx[]; };
+layout(set = 0, binding = 1) writeonly buffer A { float a[]; };
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  float m = -3.4028234e38;
+  for (uint c = 0u; c < uint(CHUNKS); c++) m = max(m, LDF(mx, uint(CHUNKS) * i + c).x);
+  float den = 0.0, num = 0.0;
+  for (uint c = 0u; c < uint(CHUNKS); c++) {
+    vec4 q = LDF(mx, uint(CHUNKS) * i + c);
+    float e = exp(q.x - m);
+    den += q.y * e;
+    num += q.z * e;
+  }
+  a[i] = num / den;
+}

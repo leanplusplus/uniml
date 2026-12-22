@@ -1,0 +1,15 @@
+#version 450
+// A launch for bench.c that only reads weights, so that a later launch finds them near at hand.
+// Thread t loads four words at word p[0] + 4 STEP t: with STEP 2, one load in every 32 bytes,
+// with STEP 8 one in every 128. Nothing is written
+// unless the words are a pattern that does not occur, which keeps the compiler from dropping the
+// load. Launch bytes / (16 STEP) / 256 groups of 256.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w[]; };
+layout(set = 0, binding = 1) readonly buffer P { uint p[]; };
+layout(set = 0, binding = 2) writeonly buffer D { float d[]; };
+void main() {
+  uint t = gl_GlobalInvocationID.x;
+  uvec4 u = w[(p[0] >> 2) + uint(STEP) * t];
+  if (u.x == 0x12345678u && u.y == 0x9abcdef0u && u.z == 0x0fedcba9u) d[0] = 1.0;
+}

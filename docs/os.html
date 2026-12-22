@@ -1,0 +1,2010 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>unimlOS: Confidential Neural Desktop in Intel TDX + NVIDIA H100 CC</title>
+<meta name="description" content="Windowed Confidential Neural Desktop OS running inside an Intel TDX trust domain and NVIDIA H100 in confidential mode, verified in your browser with HPKE sealing.">
+<style>
+  :root {
+    --paper: #f6f4ef; --card: #fffdf9; --ink: #1b1d1c; --soft: #5d635f; --line: #dcd8cd;
+    --accent: #0f6b52; --accent-ink: #ffffff; --good-bg: #e2f1ea; --warn: #8a6100; --warn-bg: #f7ecd0;
+    --bad: #a3271c; --bad-bg: #f8e1dc; --code: #f0ede5; --canvas-dot: rgba(27,29,28,0.09);
+    --win-shadow: 0 12px 32px rgba(20, 24, 22, 0.12);
+    --term-bg: #151918; --term-ink: #e8ece8; --term-soft: #93a098; --term-line: #28302d; --term-accent: #43c59e;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+    --sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #121514; --card: #1a1e1c; --ink: #e9ebe7; --soft: #9aa39d; --line: #2c3330;
+      --accent: #43c59e; --accent-ink: #06231a; --good-bg: #12322a; --warn: #e6bd5a; --warn-bg: #33290f;
+      --bad: #ff9d8f; --bad-bg: #3a1713; --code: #0e1110; --canvas-dot: rgba(233,235,231,0.08);
+      --win-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+      --term-bg: #0c0f0e; --term-ink: #e9ebe7; --term-soft: #8e9992; --term-line: #242b28; --term-accent: #43c59e;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--paper); color: var(--ink); font: 14px/1.45 var(--sans);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  a { color: var(--accent); }
+  code { font: 0.86em var(--mono); background: var(--code); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+  button {
+    font: 600 0.84rem var(--sans); color: var(--accent-ink); background: var(--accent);
+    border: 1px solid var(--accent); border-radius: 8px; padding: 6px 12px; cursor: pointer;
+    transition: opacity 0.12s ease, border-color 0.12s ease;
+  }
+  button.secondary { background: var(--card); color: var(--ink); border-color: var(--line); }
+  button.ghost { background: transparent; color: var(--soft); border-color: transparent; padding: 4px 8px; }
+  button.ghost:hover:not(:disabled) { color: var(--ink); background: var(--code); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  input[type="text"], select, textarea {
+    background: var(--code); color: var(--ink); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 10px; font: 0.82rem/1.4 var(--mono);
+  }
+
+  /* Top OS Bar */
+  .os-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 8px 14px; background: var(--card); border-bottom: 1px solid var(--line); z-index: 40;
+  }
+  .os-left, .os-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 8px; font: 700 1rem var(--mono); color: var(--ink); text-decoration: none; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--warn); display: inline-block; }
+  .dot.ok { background: var(--accent); }
+  .dot.bad { background: var(--bad); }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+    font: 600 0.74rem/1.2 var(--mono); background: var(--code); color: var(--soft); border: 1px solid var(--line);
+  }
+  .pill.ok { background: var(--good-bg); color: var(--accent); border-color: transparent; }
+  .pill.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
+  .pill.bad { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
+  .pill.click { cursor: pointer; }
+  .pill.click:hover { filter: brightness(0.96); }
+
+  .kv-meter { display: inline-flex; align-items: center; gap: 6px; }
+  .kv-track { width: 54px; height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; }
+  .kv-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.2s ease; }
+
+  /* Universal Spotlight Bar */
+  .spotlight {
+    position: relative; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 14px; background: var(--card); border-bottom: 1px solid var(--line); z-index: 35;
+  }
+  .spotlight input[type="text"] { flex: 1 1 280px; min-width: 180px; font-family: var(--sans); font-size: 0.9rem; padding: 7px 12px; }
+  .stage-pill { font: 500 0.74rem var(--mono); color: var(--soft); margin-left: auto; }
+  .stage-pill.active { color: var(--accent); font-weight: 600; }
+
+  .opts-wrap { position: relative; }
+  .opts-popover {
+    position: absolute; top: calc(100% + 6px); right: 0; width: 250px; z-index: 60;
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 12px; box-shadow: var(--win-shadow); display: none; flex-direction: column; gap: 10px;
+  }
+  .opts-popover.open { display: flex; }
+  .opts-popover label { font-size: 0.78rem; color: var(--soft); font-weight: 600; display: flex; flex-direction: column; gap: 4px; }
+  .opts-popover .check-row { flex-direction: row; align-items: center; gap: 8px; cursor: pointer; font-weight: 500; color: var(--ink); }
+  .opts-popover .check-row input { margin: 0; accent-color: var(--accent); }
+
+  /* Desktop Canvas + Left Desktop Icons */
+  .desktop {
+    position: relative; flex: 1 1 auto; overflow: hidden;
+    background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
+    background-size: 20px 20px;
+  }
+  .desk-icons {
+    position: absolute; top: 14px; left: 14px; display: flex; flex-direction: column; gap: 8px; z-index: 2;
+  }
+  .desk-icon {
+    width: 84px; padding: 8px 6px; border-radius: 10px; background: transparent; border: 1px solid transparent;
+    color: var(--ink); display: flex; flex-direction: column; align-items: center; gap: 5px;
+    cursor: pointer; text-align: center;
+  }
+  .desk-icon:hover { background: var(--card); border-color: var(--line); box-shadow: 0 4px 12px rgba(0,0,0,0.06); }
+  .desk-icon svg { width: 24px; height: 24px; stroke: var(--accent); fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .desk-icon span { font: 500 0.72rem/1.2 var(--sans); color: var(--ink); }
+
+  .empty-state {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    padding: 20px 20px 20px 112px; pointer-events: none; z-index: 3;
+  }
+  .empty-card {
+    position: relative; max-width: 520px; background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 18px 20px; box-shadow: var(--win-shadow); pointer-events: auto;
+  }
+  .empty-card h1 { font-size: 1.25rem; margin: 0 24px 6px 0; letter-spacing: -0.02em; }
+  .empty-card p { margin: 0 0 12px; color: var(--soft); font-size: 0.9rem; }
+  .empty-dismiss { position: absolute; top: 10px; right: 10px; }
+
+  /* Floating OS Windows */
+  .win {
+    position: absolute; display: flex; flex-direction: column;
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    box-shadow: var(--win-shadow); overflow: hidden; min-width: 300px; min-height: 220px;
+  }
+  .win.focused { border-color: var(--accent); }
+  .win.maximized { left: 8px !important; top: 8px !important; width: calc(100% - 16px) !important; height: calc(100% - 16px) !important; }
+  .win.minimized { display: none; }
+  .win-title {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; background: var(--paper); border-bottom: 1px solid var(--line);
+    cursor: grab; user-select: none; touch-action: none;
+  }
+  .win-title:active { cursor: grabbing; }
+  .win-title-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .win-title-text { font: 600 0.82rem var(--sans); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .win-title-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .win-ctl {
+    width: 24px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+    font: 600 0.8rem var(--mono); background: transparent; color: var(--soft); border: 1px solid transparent; border-radius: 6px;
+  }
+  .win-ctl:hover { background: var(--code); color: var(--ink); border-color: var(--line); }
+  .win-body { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; position: relative; background: var(--card); }
+  .win-frame { flex: 1 1 auto; width: 100%; height: 100%; border: 0; background: #121514; }
+  .win-source { flex: 1 1 auto; margin: 0; padding: 12px; overflow: auto; background: var(--code); font: 0.78rem/1.45 var(--mono); }
+  .win-refine {
+    display: flex; gap: 6px; padding: 7px 10px; border-top: 1px solid var(--line); background: var(--paper);
+  }
+  .win-refine input { flex: 1; font-family: var(--sans); }
+  .win-resize {
+    position: absolute; right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize; z-index: 5;
+    background: linear-gradient(135deg, transparent 50%, var(--line) 50%, var(--line) 65%, transparent 65%, transparent 78%, var(--soft) 78%);
+  }
+
+  /* Live Build State Card + Truncation Warning Banner */
+  .build-card {
+    flex: 1 1 auto; display: flex; flex-direction: column; justify-content: center; align-items: center;
+    padding: 24px; gap: 14px; text-align: center; background: var(--paper);
+  }
+  .build-steps {
+    width: 100%; max-width: 390px; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--card); overflow: hidden; text-align: left;
+  }
+  .build-step {
+    display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-top: 1px solid var(--line);
+    font: 500 0.8rem var(--mono); color: var(--soft);
+  }
+  .build-step:first-child { border-top: 0; }
+  .build-step.active { color: var(--ink); font-weight: 600; background: var(--good-bg); }
+  .build-step.done { color: var(--accent); }
+  .build-step.fail { color: var(--bad); background: var(--bad-bg); }
+  .trunc-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 6px 12px; background: var(--warn-bg); color: var(--warn); border-bottom: 1px solid var(--line);
+    font-size: 0.79rem; font-weight: 600;
+  }
+  .err-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 6px 12px; background: var(--bad-bg); color: var(--bad); border-bottom: 1px solid var(--line);
+    font-size: 0.78rem; font-weight: 600;
+  }
+  .perm-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 7px 12px; background: var(--good-bg); color: var(--ink); border-bottom: 1px solid var(--line);
+    font-size: 0.78rem;
+  }
+  .perm-bar .perm-acts { display: flex; gap: 5px; align-items: center; }
+  .dock-win-btn {
+    font: 500 0.75rem var(--mono); padding: 4px 9px; border-radius: 6px;
+    background: var(--paper); color: var(--soft); border: 1px solid var(--line); max-width: 170px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .dock-win-btn.active { border-color: var(--accent); color: var(--ink); background: var(--good-bg); }
+  .dock-win-btn.min { opacity: 0.75; border-style: dashed; }
+  .desk-pinned { display: flex; flex-direction: column; gap: 8px; }
+  .desk-icon.pinned { border-color: rgba(67, 197, 158, 0.35); }
+
+  /* Built-in window interiors */
+  .scroll-pad { flex: 1 1 auto; overflow-y: auto; padding: 12px 14px; }
+  .studio-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 8px; }
+  .preset-card {
+    text-align: left; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--paper); color: var(--ink); cursor: pointer; display: flex; flex-direction: column; gap: 4px;
+  }
+  .preset-card:hover:not(:disabled) { border-color: var(--accent); }
+  .preset-card b { font-size: 0.84rem; }
+  .preset-card span { font-size: 0.76rem; color: var(--soft); font-weight: 400; }
+
+  .chat-msg { margin-bottom: 10px; padding: 9px 11px; border-radius: 10px; border: 1px solid var(--line); background: var(--paper); }
+  .chat-msg.user { border-left: 3px solid var(--accent); }
+  .chat-msg .who { font: 600 0.72rem var(--mono); color: var(--accent); text-transform: uppercase; margin-bottom: 4px; }
+  .chat-msg .txt { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.86rem; }
+  .chat-msg .meta { font: 0.72rem var(--mono); color: var(--soft); margin-top: 5px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+  .term-wrap { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; background: var(--term-bg); color: var(--term-ink); font: 0.81rem/1.5 var(--mono); }
+  .term-log { flex: 1 1 auto; overflow-y: auto; padding: 12px; }
+  .term-entry { margin-bottom: 10px; }
+  .term-entry .cmd { color: var(--term-accent); font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .term-entry .out { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 2px; }
+  .term-entry .meta { font-size: 0.7rem; color: var(--term-soft); margin-top: 3px; }
+  .term-entry.sys .out { color: var(--term-soft); }
+  .term-entry.err .out { color: #ff9d8f; }
+  .term-chips { display: flex; flex-wrap: wrap; gap: 5px; padding: 7px 10px; border-top: 1px solid var(--term-line); }
+  .chip {
+    font: 500 0.73rem var(--mono); padding: 3px 8px; border-radius: 6px;
+    background: transparent; color: var(--term-soft); border: 1px solid var(--term-line);
+  }
+  .chip:hover:not(:disabled) { color: var(--term-ink); border-color: var(--term-accent); }
+  .term-input { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-top: 1px solid var(--term-line); }
+  .term-input textarea {
+    flex: 1; min-height: 30px; max-height: 84px; resize: none; background: transparent;
+    color: var(--term-ink); border: 1px solid var(--term-line); font: 0.81rem/1.4 var(--mono);
+  }
+
+  /* Bottom Suggested Apps Bar + App Dock */
+  .bottom-bars { background: var(--card); border-top: 1px solid var(--line); z-index: 40; }
+  .suggest-bar {
+    display: flex; align-items: center; gap: 7px; padding: 7px 14px;
+    border-bottom: 1px solid var(--line); overflow-x: auto; white-space: nowrap;
+  }
+  .suggest-label { font: 600 0.72rem var(--mono); text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); margin-right: 4px; }
+  .suggest-pill {
+    font: 500 0.78rem var(--sans); padding: 4px 10px; border-radius: 999px;
+    background: var(--paper); color: var(--ink); border: 1px solid var(--line); cursor: pointer; flex-shrink: 0;
+  }
+  .suggest-pill:hover { border-color: var(--accent); color: var(--accent); }
+  .dock {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 7px 14px;
+  }
+  .dock-apps, .dock-minimized { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .dock-btn {
+    font: 600 0.78rem var(--sans); padding: 5px 10px; border-radius: 8px;
+    background: var(--code); color: var(--ink); border: 1px solid var(--line);
+  }
+  .dock-btn:hover { border-color: var(--accent); }
+  .dock-min-btn {
+    font: 500 0.75rem var(--mono); padding: 4px 9px; border-radius: 6px;
+    background: var(--good-bg); color: var(--accent); border: 1px solid transparent;
+  }
+
+  /* Slide-over Attestation & Wire Inspector Drawer */
+  .drawer-backdrop {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.35); z-index: 90; display: none;
+  }
+  .drawer-backdrop.open { display: block; }
+  .drawer {
+    position: fixed; top: 0; right: 0; bottom: 0; width: min(520px, 96vw);
+    background: var(--card); border-left: 1px solid var(--line); z-index: 100;
+    display: flex; flex-direction: column; transform: translateX(100%); transition: transform 0.18s ease;
+    box-shadow: -12px 0 36px rgba(0, 0, 0, 0.25);
+  }
+  .drawer.open { transform: translateX(0); }
+  .drawer-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 12px 16px; border-bottom: 1px solid var(--line);
+  }
+  .drawer-body { flex: 1 1 auto; overflow-y: auto; padding: 14px 16px; }
+  .section-title { font: 600 0.72rem var(--mono); text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); margin: 14px 0 6px; }
+  .section-title:first-child { margin-top: 0; }
+  .facts { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--paper); }
+  .facts div { display: grid; grid-template-columns: 112px 1fr; gap: 4px 10px; padding: 7px 12px; border-top: 1px solid var(--line); font-size: 0.8rem; }
+  .facts div:first-child { border-top: 0; }
+  .facts b { color: var(--soft); }
+  .facts code { background: none; padding: 0; font-size: 0.75rem; }
+  .rows { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--paper); }
+  .row { display: grid; grid-template-columns: 50px 1fr; gap: 2px 8px; padding: 7px 12px; border-top: 1px solid var(--line); }
+  .row:first-child { border-top: 0; }
+  .row .mark { font: 600 0.71rem/1.7 var(--mono); color: var(--accent); }
+  .row.fails .mark { color: var(--bad); }
+  .row b { font-size: 0.81rem; display: block; }
+  .row span { font-size: 0.76rem; color: var(--soft); display: block; overflow-wrap: anywhere; }
+  .pin-grid { display: grid; grid-template-columns: 1fr; gap: 8px; margin-top: 8px; }
+  .pin-grid label { font-size: 0.76rem; color: var(--soft); display: block; margin-bottom: 3px; font-weight: 600; }
+  .pin-grid input { width: 100%; }
+  .wire-pre {
+    margin: 6px 0 0; padding: 10px; border-radius: 8px; background: var(--code);
+    font: 0.74rem/1.45 var(--mono); overflow-x: auto; white-space: pre-wrap;
+  }
+
+  @media (max-width: 640px) {
+    .desk-icons { display: none; }
+    .empty-state { padding: 16px; }
+  }
+</style>
+</head>
+<body>
+  <header class="os-bar">
+    <div class="os-left">
+      <a class="brand" href="os.html"><span class="dot" id="statusDot"></span>unimlOS</a>
+      <button id="connect">Verify Trust</button>
+      <span class="pill" id="modelBadge">no model</span>
+      <span class="pill kv-meter" id="kvPill">
+        <span id="kvText">KV 0 / 8192</span>
+        <span class="kv-track"><span class="kv-fill" id="kvFill"></span></span>
+      </span>
+    </div>
+    <div class="os-right">
+      <button type="button" class="pill click" id="cascadeBtn" title="Cascade open windows">Cascade</button>
+      <button type="button" class="pill click" id="trustPill" title="Open Attestation & Wire Inspector">verifying… · inspect</button>
+      <a href="index.html" class="pill" style="text-decoration:none">Overview</a>
+    </div>
+  </header>
+
+  <section class="spotlight">
+    <input type="text" id="spotInput" placeholder="What should unimlOS build or run?" spellcheck="false">
+    <select id="spotMode" title="Mode">
+      <option value="1" selected>Build App</option>
+      <option value="2">Ask Assistant</option>
+      <option value="0">Terminal</option>
+    </select>
+    <button id="spotRun">Run</button>
+    <div class="opts-wrap">
+      <button type="button" id="optsBtn" class="secondary" title="Generation & session options">⚙</button>
+      <div class="opts-popover" id="optsPopover">
+        <label>
+          Max tokens
+          <select id="spotMaxNew">
+            <option value="1024">1024 tok</option>
+            <option value="2048">2048 tok</option>
+            <option value="2560" selected>2560 tok (apps)</option>
+            <option value="3584">3584 tok</option>
+          </select>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="spotFreshKv" checked>
+          <span>Fresh session</span>
+        </label>
+        <button type="button" id="openInspectorFromOpts" class="secondary">Pin hashes &amp; relay…</button>
+      </div>
+    </div>
+    <span class="stage-pill" id="stagePill">Connecting…</span>
+  </section>
+
+  <main class="desktop" id="desktop">
+    <nav class="desk-icons" aria-label="Desktop Shortcuts">
+      <button type="button" class="desk-icon" id="iconStudio">
+        <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>App Studio</span>
+      </button>
+      <button type="button" class="desk-icon" id="iconNotes">
+        <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+        <span>AI Notes</span>
+      </button>
+      <button type="button" class="desk-icon" id="iconAssistant">
+        <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span>Assistant</span>
+      </button>
+      <button type="button" class="desk-icon" id="iconTerminal">
+        <svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span>Terminal</span>
+      </button>
+      <button type="button" class="desk-icon" id="iconTelemetry">
+        <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span>Trust</span>
+      </button>
+      <button type="button" class="desk-icon" id="iconSnake">
+        <svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="3"/><line x1="6" y1="12" x2="10" y2="12"/><line x1="8" y1="10" x2="8" y2="14"/><circle cx="15.5" cy="11" r="1"/><circle cx="17.5" cy="13" r="1"/></svg>
+        <span>Neon Snake</span>
+      </button>
+      <button type="button" class="desk-icon" id="iconSynth">
+        <svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+        <span>Neural Synth</span>
+      </button>
+      <button type="button" class="desk-icon" id="iconFiles">
+        <svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        <span>Files</span>
+      </button>
+      <div id="pinnedIcons" class="desk-pinned"></div>
+    </nav>
+
+    <div class="empty-state" id="emptyState">
+      <div class="empty-card">
+        <button type="button" class="ghost empty-dismiss" id="welcomeDismiss" title="Dismiss">×</button>
+        <h1>Confidential Neural Desktop</h1>
+        <p>Every prompt, generated HTML5 app, and Linux shell turn is <strong>HPKE-sealed in your browser</strong>
+          and verified locally against an <strong>Intel TDX quote</strong> and <strong>NVIDIA H100 P-384 SPDM
+          attestation</strong>. Apps run inside locked <code>sandbox="allow-scripts"</code> iframes with
+          <code>window.unimlOS</code> syscalls and a private client-side workspace.</p>
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          <button type="button" id="emptySnake">Build Retro Snake (AI)</button>
+          <button type="button" id="emptyNotes" class="secondary">Open AI Notes</button>
+          <button type="button" id="emptyFiles" class="secondary">Open Files</button>
+          <button type="button" id="emptyTerm" class="secondary">Open Terminal</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="bottom-bars">
+    <div class="suggest-bar" id="suggestBar">
+      <span class="suggest-label">Suggested apps</span>
+      <div id="suggestPills" style="display:inline-flex; gap:7px; align-items:center"></div>
+      <button type="button" class="secondary" id="shuffleBtn" style="padding:4px 10px; font-size:0.76rem; flex-shrink:0">Shuffle ideas</button>
+    </div>
+    <div class="dock">
+      <div class="dock-apps">
+        <button type="button" class="dock-btn" id="dockStudio">App Studio</button>
+        <button type="button" class="dock-btn" id="dockNotes">AI Notes</button>
+        <button type="button" class="dock-btn" id="dockFiles">Files</button>
+        <button type="button" class="dock-btn" id="dockAssistant">Neural Assistant</button>
+        <button type="button" class="dock-btn" id="dockTerminal">Linux Terminal</button>
+        <button type="button" class="dock-btn" id="dockTelemetry">Trust</button>
+      </div>
+      <div class="dock-minimized" id="dockMin"></div>
+    </div>
+  </footer>
+
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
+  <aside class="drawer" id="drawer" aria-label="Attestation and Wire Inspector">
+    <div class="drawer-head">
+      <div>
+        <div style="font:600 0.72rem var(--mono); color:var(--accent); text-transform:uppercase">Browser Crypto Check</div>
+        <strong id="inspectorTitle">Attestation &amp; Wire Inspector</strong>
+      </div>
+      <button type="button" class="secondary" id="drawerClose">Close</button>
+    </div>
+    <div class="drawer-body">
+      <div class="section-title">Connection &amp; Pinning</div>
+      <div class="pin-grid">
+        <div>
+          <label for="relay">Untrusted HTTP relay</label>
+          <input type="text" id="relay" spellcheck="false">
+        </div>
+        <label style="display:flex; align-items:center; gap:7px; font-size:0.8rem; color:var(--soft); cursor:pointer">
+          <input type="checkbox" id="allowOrdinary">
+          <span>Allow ordinary GPU mode (<code>mode = 0</code>, local dev only)</span>
+        </label>
+        <div><label for="pinRtmr1">Expected RTMR1 (hex)</label><input type="text" id="pinRtmr1" placeholder="optional 96-hex" spellcheck="false"></div>
+        <div><label for="pinWeights">Expected weights SHA-256</label><input type="text" id="pinWeights" placeholder="optional 64-hex" spellcheck="false"></div>
+        <div><label for="pinTokens">Expected tokenizer SHA-256</label><input type="text" id="pinTokens" placeholder="optional 64-hex" spellcheck="false"></div>
+        <div><label for="pinFirmware">Expected GSP .fwimage SHA-256</label><input type="text" id="pinFirmware" placeholder="optional 64-hex" spellcheck="false"></div>
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px">
+        <button type="button" class="secondary" id="fillQwen4B">Pin Qwen3-4B</button>
+        <button type="button" class="secondary" id="fillQwen06">Pin Qwen3-0.6B</button>
+        <button type="button" class="secondary" id="clearPins">Clear</button>
+      </div>
+
+      <div class="section-title">Attested Facts</div>
+      <div class="facts" id="inspectFacts">
+        <div><b>Status</b><span>Not attested yet.</span></div>
+      </div>
+
+      <div class="section-title">Verification Steps</div>
+      <div class="rows" id="inspectSteps">
+        <div class="row"><div class="mark">wait</div><div><b>Verifying trust…</b><span>7-step Intel TDX + NVIDIA H100 P-384 + HPKE</span></div></div>
+      </div>
+
+      <div class="section-title">Wire Transparency</div>
+      <pre class="wire-pre" id="inspectWire">No frames exchanged yet.</pre>
+    </div>
+  </aside>
+
+<script src="verify.js"></script>
+<script src="seal.js"></script>
+<script src="os.js"></script>
+<script src="os-apps.js"></script>
+<script>
+(() => {
+  const el = (id) => document.getElementById(id);
+  const make = (tag, text, cls) => {
+    const n = document.createElement(tag);
+    if (text != null) n.textContent = text;
+    if (cls) n.className = cls;
+    return n;
+  };
+
+  const { hex } = TdxQuote;
+  const {
+    KNOWN_MODELS,
+    VFS_MAX_FILE_BYTES,
+    normalizeVfsPath,
+    verifyKeyResponse,
+    verifyAnswerResponse,
+    buildOsRequest,
+    analyzeHtmlApp,
+    buildSandboxedAppDoc,
+    fetchKey,
+    sendSealedFrame,
+  } = UnimlOs;
+  const { CATALOG } = UnimlOsApps;
+
+  const defaultRelay = /^https?:/i.test(window.location.origin)
+    ? window.location.origin
+    : "http://127.0.0.1:8080";
+  el("relay").value = defaultRelay;
+
+  // ---- Suggested app catalog & shuffle pool
+  const PRIMARY_SUGGESTIONS = [
+    { label: "Retro Snake", prompt: "Build a playable Retro Snake game using a flex column layout (header HUD bar with Score, Best, Level above a 400x400 canvas, footer buttons below — zero fixed/overlapping overlays). Start in a visible Ready state until Arrow/WASD or Start; prevent self-collision when dx===0&&dy===0, scale speed dynamically, and save Best score in localStorage." },
+    { label: "Polyphonic Synth", prompt: "Build an interactive polyphonic WebAudio synthesizer with piano keyboard, waveform selector, filter cutoff, ADSR sliders, and live waveform canvas." },
+    { label: "Compound Interest + Chart", prompt: "Build a compound interest calculator with principal, monthly contribution, rate, years sliders, summary KPIs, and an interactive SVG growth chart." },
+    { label: "Pixel Paint", prompt: "Build a 16x16 pixel art paint studio with color palette, brush, eraser, fill bucket, grid toggle, and PNG data-URL preview/export." },
+    { label: "Pomodoro + Chimes", prompt: "Build a Pomodoro focus timer with 25/5/15 presets, circular SVG progress ring, session counter, task list, and WebAudio gentle completion chimes." },
+    { label: "3D Wireframe Cube", prompt: "Build an interactive 3D wireframe polyhedron viewer on HTML5 Canvas with mouse drag rotation, auto-spin, FOV slider, and shape switcher (cube, octahedron, torus)." },
+    { label: "Kanban Board", prompt: "Build a Kanban task board with To Do, In Progress, Done columns, add/delete/move cards, priority tags, and live column counts saved in localStorage." },
+    { label: "Unit Converter", prompt: "Build an instant scientific unit converter covering length, mass, temperature, speed, data storage, and time with live multi-unit readout." },
+  ];
+  const EXTRA_SUGGESTIONS = [
+    { label: "Game of Life", prompt: "Build an interactive Conway's Game of Life simulator on Canvas with play/pause, step, clear, random seed, glider presets, and generation counter." },
+    { label: "Drum Machine", prompt: "Build a 16-step WebAudio drum machine sequencer with kick, snare, hi-hat, clap tracks, BPM slider, and play/stop controls." },
+    { label: "Boids Swarm", prompt: "Build an interactive Canvas boids flocking simulation with sliders for separation, alignment, cohesion, count, and mouse attractor/repeller." },
+    { label: "Fourier Spirograph", prompt: "Build an animated Fourier epicycle / spirograph drawing studio on Canvas with adjustable radii, speeds, trail colors, and clear button." },
+    { label: "Markdown Pad", prompt: "Build a live split-pane Markdown editor and previewer with headings, lists, code blocks, word count, and sample templates." },
+    { label: "Scientific Calc", prompt: "Build an interactive scientific calculator with trig, log, powers, memory buttons, keyboard support, and clickable calculation history." },
+    { label: "Regex Tester", prompt: "Build an interactive regular expression tester with pattern, flags, test text, highlighted match spans, and capture group table." },
+    { label: "Falling Sand", prompt: "Build an interactive falling sand physics toy on Canvas with sand, water, stone, and erase brushes plus particle count." },
+  ];
+  const ALL_SUGGESTIONS = [...PRIMARY_SUGGESTIONS, ...EXTRA_SUGGESTIONS];
+  let suggestOffset = 0;
+
+  // ---- Persistent Client-Side Virtual Filesystem (/home/user) & App Storage
+  const VFS_STORAGE_KEY = "unimlOS.vfs.v1";
+  const APP_LS_KEY = "unimlOS.ls.v1";
+  const DEFAULT_VFS = {
+    "/home/user/welcome.md":
+      "# Welcome to unimlOS\n\n" +
+      "- **HPKE + Dual Attestation**: Every prompt, generated HTML5 app, and shell command runs inside Intel TDX + NVIDIA H100 CC.\n" +
+      "- **Workspace (/home/user)**: Shared safely across Neural Files, AI Notes, and capability-approved apps via `window.unimlOS.fs`.\n" +
+      "- **Try it**: Open `/home/user/budget.csv` in Files and click **Build App from File**!\n",
+    "/home/user/todo.txt":
+      "[ ] Try Neon Snake high score persistence\n" +
+      "[ ] Generate an interactive chart from /home/user/budget.csv\n" +
+      "[ ] Compose an arpeggio in Neural Synth\n" +
+      "[ ] Inspect TDX + NVIDIA P-384 attestation quotes\n",
+    "/home/user/budget.csv":
+      "category,monthly_usd,target_usd,notes\n" +
+      "Compute & GPU,420,400,TDX confidential node\n" +
+      "Housing,1850,1850,Fixed rent\n" +
+      "Groceries,540,500,Weekly market\n" +
+      "Utilities,165,180,Power + fiber\n" +
+      "Dining & Coffee,210,160,Cut back slightly\n" +
+      "Savings,900,850,Index reserve\n",
+  };
+
+  function loadJsonStore(key, fallback) {
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return typeof fallback === "function" ? fallback() : { ...fallback };
+  }
+
+  function saveJsonStore(key, obj) {
+    try { window.localStorage.setItem(key, JSON.stringify(obj)); } catch {}
+  }
+
+  const vfsFiles = new Map(Object.entries(loadJsonStore(VFS_STORAGE_KEY, () => ({ ...DEFAULT_VFS }))));
+  if (vfsFiles.size === 0) {
+    for (const [k, v] of Object.entries(DEFAULT_VFS)) vfsFiles.set(k, v);
+  }
+  const appStorageMap = loadJsonStore(APP_LS_KEY, () => ({}));
+
+  function persistVfs() {
+    saveJsonStore(VFS_STORAGE_KEY, Object.fromEntries(vfsFiles.entries()));
+  }
+
+  function vfsList(dir = "/home/user") {
+    const base = normalizeVfsPath(dir);
+    const prefix = base === "/" ? "/" : base + "/";
+    const out = [];
+    for (const [p, content] of vfsFiles.entries()) {
+      if (p === base || p.startsWith(prefix)) {
+        out.push({ path: p, isDir: false, size: String(content).length });
+      }
+    }
+    out.sort((a, b) => a.path.localeCompare(b.path));
+    return out;
+  }
+
+  function vfsRead(rawPath) {
+    const p = normalizeVfsPath(rawPath);
+    if (!vfsFiles.has(p)) throw new Error("file not found: " + p);
+    return { path: p, content: vfsFiles.get(p) };
+  }
+
+  function vfsWrite(rawPath, content) {
+    const p = normalizeVfsPath(rawPath);
+    const txt = String(content == null ? "" : content);
+    if (new TextEncoder().encode(txt).length > VFS_MAX_FILE_BYTES) {
+      throw new Error("file exceeds 256 KiB limit");
+    }
+    vfsFiles.set(p, txt);
+    persistVfs();
+    renderPinnedIcons();
+    return { path: p, size: txt.length };
+  }
+
+  function vfsRm(rawPath) {
+    const p = normalizeVfsPath(rawPath);
+    const existed = vfsFiles.delete(p);
+    persistVfs();
+    renderPinnedIcons();
+    return { path: p, removed: existed };
+  }
+
+  function vfsWorkspaceHint(promptText) {
+    const entries = vfsList("/home/user");
+    const names = entries.map((e) => e.path + " (" + e.size + "B)").join(", ");
+    let extra = "";
+    for (const e of entries) {
+      if (promptText.includes(e.path) || promptText.includes(e.path.split("/").pop())) {
+        extra += "\n[" + e.path + "]:\n" + String(vfsFiles.get(e.path) || "").slice(0, 1200) + "\n";
+      }
+    }
+    return "[Workspace /home/user files: " + names + "]" + extra;
+  }
+
+  function getAppStorage(scope) {
+    const s = appStorageMap[scope];
+    return (s && typeof s === "object") ? { ...s } : {};
+  }
+
+  function mutateAppStorage(scope, op, k, v) {
+    if (!appStorageMap[scope] || typeof appStorageMap[scope] !== "object") appStorageMap[scope] = {};
+    if (op === "set") appStorageMap[scope][String(k)] = String(v == null ? "" : v);
+    else if (op === "rm") delete appStorageMap[scope][String(k)];
+    else if (op === "clear") appStorageMap[scope] = {};
+    saveJsonStore(APP_LS_KEY, appStorageMap);
+  }
+
+  // ---- Desktop State & Guest Serialization Queue
+  let sealPub = null;
+  let attestedBaseline = null; // { weights, tokens, firmware, rtmr1 }
+  let connectPromise = null;
+  let welcomeDismissed = false;
+  let lastKeySnapshot = null;
+  let lastTurnSnapshot = null;
+  let kvPos = 0;
+  let kvMost = 8192;
+  let activeModelName = "no model";
+  let activeMode = null;
+  let turnLog = [];
+  let topZ = 10;
+  let winSeq = 0;
+  let stageTimer = null;
+  let stageStartMs = 0;
+  let guestChain = Promise.resolve();
+  const windowsById = new Map();
+  const sessionKv = new Map(Object.entries(loadJsonStore("unimlOS.sessionKv.v1", () => ({}))));
+
+  function enqueueGuestTurn(taskFn) {
+    const run = guestChain.then(taskFn, taskFn);
+    guestChain = run.catch(() => {});
+    return run;
+  }
+
+  function setStage(label, active = false) {
+    const pill = el("stagePill");
+    if (stageTimer) {
+      clearInterval(stageTimer);
+      stageTimer = null;
+    }
+    if (active) {
+      stageStartMs = performance.now();
+      pill.className = "stage-pill active";
+      const tick = () => {
+        const s = ((performance.now() - stageStartMs) / 1000).toFixed(1);
+        pill.textContent = `${label} · ${s}s`;
+      };
+      tick();
+      stageTimer = setInterval(tick, 100);
+    } else {
+      pill.className = "stage-pill";
+      pill.textContent = label;
+    }
+  }
+
+  function updateKv(pos, most) {
+    if (pos != null) kvPos = pos;
+    if (most != null) kvMost = most;
+    el("kvText").textContent = `KV ${kvPos} / ${kvMost}`;
+    const pct = kvMost > 0 ? Math.min(100, Math.round((kvPos / kvMost) * 100)) : 0;
+    el("kvFill").style.width = `${pct}%`;
+    el("kvPill").className = "pill kv-meter " + (kvPos > kvMost * 0.9 ? "warn" : sealPub ? "ok" : "");
+  }
+
+  function updateTrustHeader(state, label) {
+    const dot = el("statusDot");
+    const pill = el("trustPill");
+    dot.className = "dot" + (state ? " " + state : "");
+    pill.className = "pill click" + (state ? " " + state : "");
+    pill.textContent = label;
+  }
+
+  function getVerifyOpts(pinToBaseline = true) {
+    const opts = {
+      allowOrdinary: el("allowOrdinary").checked,
+      expectedRtmr1: el("pinRtmr1").value.trim() || null,
+      expectedWeightsHash: el("pinWeights").value.trim() || null,
+      expectedTokensHash: el("pinTokens").value.trim() || null,
+      expectedFirmwareHash: el("pinFirmware").value.trim() || null,
+    };
+    if (pinToBaseline && attestedBaseline) {
+      if (!opts.expectedWeightsHash) opts.expectedWeightsHash = attestedBaseline.weights;
+      if (!opts.expectedTokensHash) opts.expectedTokensHash = attestedBaseline.tokens;
+      if (!opts.expectedFirmwareHash) opts.expectedFirmwareHash = attestedBaseline.firmware;
+      if (!opts.expectedRtmr1 && attestedBaseline.rtmr1) opts.expectedRtmr1 = attestedBaseline.rtmr1;
+    }
+    return opts;
+  }
+
+  function openInspector(snapshot) {
+    const snap = snapshot || lastTurnSnapshot || lastKeySnapshot;
+    if (snap) renderInspector(snap);
+    el("drawerBackdrop").classList.add("open");
+    el("drawer").classList.add("open");
+  }
+
+  function closeInspector() {
+    el("drawerBackdrop").classList.remove("open");
+    el("drawer").classList.remove("open");
+  }
+
+  function renderInspector({ title, result, wireSummary }) {
+    el("inspectorTitle").textContent = title || "Attestation & Wire Inspector";
+    const rows = [];
+    const pushFact = (k, v) => {
+      const d = make("div");
+      d.append(make("b", k));
+      const sp = make("span");
+      sp.append(make("code", v || "—"));
+      d.append(sp);
+      rows.push(d);
+    };
+    const h = result.hashes || {};
+    const q = result.quoteFields || {};
+    if (result.model) pushFact("Model", result.model.name);
+    if (h.sealPub) pushFact("seal-pub", h.sealPub);
+    pushFact("GPU mode", result.mode === 1 ? "1 (Confidential Computing)" : result.mode === 0 ? "0 (Ordinary)" : "?");
+    if (q.MRTD) pushFact("MRTD", q.MRTD);
+    if (q.RTMR1) pushFact("RTMR1", q.RTMR1);
+    if (h.weights) pushFact("weights", h.weights);
+    if (h.tokens) pushFact("tokens", h.tokens);
+    if (h.firmware) pushFact("GSP .fwimage", h.firmware);
+    if (result.gpu) {
+      pushFact("H100 chain", result.gpu.certNames.join(" → "));
+      pushFact("H100 meas", `${result.gpu.numBlocks} blocks (${result.gpu.nonzeroBlocks} non-zero), SHA-384 ${result.gpu.signedSha384.slice(0, 24)}…`);
+    }
+    if (result.pace) pushFact("Pace", result.pace);
+    el("inspectFacts").replaceChildren(...rows);
+
+    el("inspectSteps").replaceChildren(...result.steps.map((s) => {
+      const r = make("div", null, "row" + (s.ok ? "" : " fails"));
+      r.append(make("div", s.ok ? "holds" : "FAILS", "mark"));
+      const cell = make("div");
+      cell.append(make("b", s.title), make("span", s.detail || ""));
+      r.append(cell);
+      return r;
+    }));
+    el("inspectWire").textContent = wireSummary || "";
+  }
+
+  function tokPerSecFromPace(pace) {
+    const matches = [...String(pace || "").matchAll(/(\d+)\s+tokens\s+a\s+second/g)];
+    if (!matches.length) return null;
+    return `${matches[matches.length - 1][1]} tok/s`;
+  }
+
+  function formatWindowBadge(res) {
+    const tdx = "TDX ✓";
+    const gpu = res.mode === 1 ? "H100 CC ✓" : "mode=0";
+    const tps = tokPerSecFromPace(res.pace);
+    return tps ? `${tdx} · ${gpu} · ${tps}` : `${tdx} · ${gpu}`;
+  }
+
+  // ---- Core Guest Operations ('k' and 'o') with auto-attestation
+  async function connectAndAttest() {
+    if (connectPromise) return connectPromise;
+    connectPromise = (async () => {
+      el("connect").disabled = true;
+      setStage("Verifying TDX + H100 P-384 trust", true);
+      updateTrustHeader("", "verifying… · inspect");
+      try {
+        const relay = el("relay").value.trim();
+        const { raw, challenge } = await fetchKey(relay);
+        const res = await verifyKeyResponse(raw, challenge, getVerifyOpts(false));
+        const snap = {
+          title: "Key Attestation ('k' · UNIMLKEY1)",
+          result: res,
+          wireSummary:
+            `Sent: 'k' || u32(32) || challenge(${hex(challenge).slice(0, 24)}…)\n` +
+            `Recv: ${raw.length} chars (key-statement, ${res.mode === 1 ? "gpu-chain, gpu-signed, gpu-signature, " : ""}quote)`,
+        };
+        lastKeySnapshot = snap;
+        renderInspector(snap);
+
+        if (!res.good) {
+          sealPub = null;
+          attestedBaseline = null;
+          updateTrustHeader("bad", "trust check FAILED · inspect");
+          setStage("Trust verification FAILED");
+          openInspector(snap);
+          return false;
+        }
+
+        sealPub = res.sealPub;
+        attestedBaseline = {
+          weights: res.hashes.weights,
+          tokens: res.hashes.tokens,
+          firmware: res.hashes.firmware,
+          rtmr1: res.quoteFields.RTMR1 || null,
+        };
+        activeModelName = res.model ? res.model.name : "Custom model";
+        activeMode = res.mode;
+        el("modelBadge").className = "pill " + (res.model && res.model.id !== "unloaded" ? "ok" : "warn");
+        el("modelBadge").textContent = activeModelName;
+        updateKv(0, kvMost);
+        updateTrustHeader(
+          res.mode === 1 ? "ok" : "warn",
+          res.mode === 1 ? "TDX ✓ · H100 CC ✓ · HPKE ✓" : "TDX ✓ · ordinary (dev) · HPKE ✓"
+        );
+        setStage("Attested & ready");
+        refreshTelemetryWindows();
+        return true;
+      } catch (err) {
+        if (err && (err.busy || err.status === 503)) {
+          updateTrustHeader("warn", "busy (503) · retry");
+          setStage("Guest busy (503) — retry shortly");
+        } else {
+          updateTrustHeader("bad", "offline · retry");
+          setStage(String(err && err.message ? err.message : err));
+        }
+        return false;
+      } finally {
+        el("connect").disabled = false;
+        connectPromise = null;
+      }
+    })();
+    return connectPromise;
+  }
+
+  async function ensureAttested() {
+    if (sealPub) return true;
+    const ok = await connectAndAttest();
+    if (!ok || !sealPub) {
+      throw new Error("Trust verification failed or relay unreachable.");
+    }
+    return true;
+  }
+
+  async function runSealedTurn({ cmd, osMode = 0, reset = false, maxNew = 512, onPhase = null }) {
+    await ensureAttested();
+    return enqueueGuestTurn(async () => {
+      let verificationFailed = false;
+      try {
+        if (onPhase) onPhase(1);
+        setStage("Sealing HPKE → H100 CC inference", true);
+        const relay = el("relay").value.trim();
+        const req = await buildOsRequest({ sealPub, maxNew, reset, osMode, cmd });
+        if (onPhase) onPhase(2);
+        const raw = await sendSealedFrame(relay, "o", req.sealed);
+        if (onPhase) onPhase(3);
+        setStage("Verifying TDX & P-384 → Mounting", true);
+        const res = await verifyAnswerResponse(raw, {
+          challenge: req.challenge,
+          questionBody: req.questionBody,
+          replyKey: req.replyKeyPair,
+        }, getVerifyOpts(true));
+
+        const snap = {
+          title: `Turn Proof ('o' · osMode=${osMode})`,
+          result: res,
+          wireSummary:
+            `Sent: 'o' || u32(${req.sealed.length}) || HPKE(enc||ct) [osMode=${osMode}, reset=${reset ? 1 : 0}, 0 plaintext bytes]\n` +
+            `Recv: ${raw.length} chars (sealed-answer + ${res.mode === 1 ? "H100 SPDM + " : ""}TDX quote, 0 plaintext bytes)`,
+        };
+        lastTurnSnapshot = snap;
+        renderInspector(snap);
+
+        if (!res.good) {
+          verificationFailed = true;
+          updateTrustHeader("bad", "turn FAILED · inspect");
+          setStage("Verification FAILED");
+          openInspector(snap);
+          throw new Error("Attestation check failed for this turn — output discarded.");
+        }
+
+        if (onPhase) onPhase(4);
+        if (res.model) {
+          activeModelName = res.model.name;
+          el("modelBadge").textContent = activeModelName;
+        }
+        if (res.paceInfo && (res.paceInfo.pos != null || res.paceInfo.most != null)) {
+          updateKv(res.paceInfo.pos, res.paceInfo.most);
+        }
+        turnLog.unshift({
+          time: new Date().toLocaleTimeString(),
+          osMode,
+          reset,
+          cmd: cmd.slice(0, 48),
+          went: res.went.length,
+          came: res.came.length,
+          pace: res.pace,
+          badge: formatWindowBadge(res),
+        });
+        if (turnLog.length > 20) turnLog.pop();
+        setStage(`Verified · ${tokPerSecFromPace(res.pace) || "ready"}`);
+        refreshTelemetryWindows();
+        return { res, snap };
+      } catch (err) {
+        if (!verificationFailed) {
+          setStage(
+            err && (err.busy || err.status === 503)
+              ? "Guest busy (503) — retry shortly"
+              : "Error: " + String(err && err.message ? err.message : err)
+          );
+        }
+        throw err;
+      }
+    });
+  }
+
+  // ---- Window Manager
+  function refreshEmptyState() {
+    el("emptyState").style.display = (!welcomeDismissed && windowsById.size === 0) ? "flex" : "none";
+  }
+
+  function renderWindowTaskbar() {
+    const box = el("dockMin");
+    const items = [];
+    for (const w of windowsById.values()) {
+      const b = make("button", w.title, "dock-win-btn" + (w.minimized ? " min" : w.el.classList.contains("focused") ? " active" : ""));
+      b.type = "button";
+      b.title = w.title;
+      b.onclick = () => {
+        if (w.minimized) {
+          w.minimized = false;
+          w.el.classList.remove("minimized");
+          focusWindow(w.id);
+        } else if (w.el.classList.contains("focused")) {
+          w.minimized = true;
+          w.el.classList.add("minimized");
+          renderWindowTaskbar();
+        } else {
+          focusWindow(w.id);
+        }
+      };
+      items.push(b);
+    }
+    box.replaceChildren(...items);
+  }
+  const renderMinimizedDock = renderWindowTaskbar;
+
+  function renderPinnedIcons() {
+    const box = el("pinnedIcons");
+    if (!box) return;
+    const saved = vfsList("/home/user/apps").filter((f) => f.path.endsWith(".html"));
+    box.replaceChildren(...saved.map((f) => {
+      const baseName = f.path.split("/").pop().replace(/\.html$/i, "");
+      const label = baseName.replace(/[-_]+/g, " ").slice(0, 14);
+      const b = make("button", null, "desk-icon pinned");
+      b.type = "button";
+      b.title = "Open saved app: " + f.path;
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.innerHTML = "<polygon points='12 2 15 8.5 22 9.3 17 14 18.5 21 12 17.5 5.5 21 7 14 2 9.3 9 8.5 12 2'/>";
+      b.append(svg, make("span", label));
+      b.onclick = () => {
+        const file = vfsRead(f.path);
+        openGenerativeAppWindow({
+          title: label,
+          prompt: "Refine or extend this saved HTML5 app cleanly.",
+          initialHtml: file.content,
+          maxNew: 2560,
+          reset: true,
+        });
+      };
+      return b;
+    }));
+  }
+
+  function cascadeWindows() {
+    const desk = el("desktop");
+    const rect = desk.getBoundingClientRect();
+    const minLeft = (rect.width || 900) > 720 ? 112 : 12;
+    let idx = 0;
+    for (const w of windowsById.values()) {
+      if (w.minimized) {
+        w.minimized = false;
+        w.el.classList.remove("minimized");
+      }
+      if (w.maximized) {
+        w.maximized = false;
+        w.el.classList.remove("maximized");
+      }
+      const off = (idx % 6) * 26;
+      w.el.style.left = `${Math.min(minLeft + off, Math.max(minLeft, (rect.width || 960) - w.el.offsetWidth - 12))}px`;
+      w.el.style.top = `${Math.min(14 + off, Math.max(8, (rect.height || 620) - w.el.offsetHeight - 12))}px`;
+      w.el.style.zIndex = String(++topZ);
+      idx++;
+    }
+    renderWindowTaskbar();
+  }
+
+  function focusWindow(id) {
+    for (const w of windowsById.values()) w.el.classList.remove("focused");
+    const win = windowsById.get(id);
+    if (!win) return;
+    win.el.style.zIndex = String(++topZ);
+    win.el.classList.add("focused");
+    renderWindowTaskbar();
+  }
+
+  function focusIframeLater(iframe) {
+    setTimeout(() => {
+      try {
+        iframe.focus();
+        if (iframe.contentWindow) iframe.contentWindow.focus();
+      } catch {}
+    }, 30);
+  }
+
+  function createWindow({ title, width = 620, height = 460, badgeText = null, proofSnap = null }) {
+    const id = "win-" + (++winSeq);
+    const desk = el("desktop");
+    const rect = desk.getBoundingClientRect();
+    const minLeft = (rect.width || 900) > 720 ? 112 : 12;
+    const w = Math.min(width, Math.max(320, (rect.width || 960) - minLeft - 16));
+    const h = Math.min(height, Math.max(240, (rect.height || 620) - 24));
+    const offset = ((winSeq - 1) % 6) * 24;
+    const left = Math.max(minLeft, Math.min(minLeft + offset, Math.max(minLeft, (rect.width || 960) - w - 12)));
+    const top = Math.max(8, Math.min(14 + offset, Math.max(8, (rect.height || 620) - h - 12)));
+
+    const winEl = make("div", null, "win focused");
+    winEl.style.left = `${left}px`;
+    winEl.style.top = `${top}px`;
+    winEl.style.width = `${w}px`;
+    winEl.style.height = `${h}px`;
+    winEl.style.zIndex = String(++topZ);
+
+    const titlebar = make("div", null, "win-title");
+    const titleLeft = make("div", null, "win-title-left");
+    const titleText = make("span", title, "win-title-text");
+    titleLeft.append(titleText);
+
+    const badgeBtn = make("button", badgeText || "", "pill ok click");
+    badgeBtn.type = "button";
+    badgeBtn.style.fontSize = "0.69rem";
+    badgeBtn.style.padding = "2px 8px";
+    if (!badgeText) badgeBtn.hidden = true;
+
+    const actions = make("div", null, "win-title-actions");
+    const minBtn = make("button", "_", "win-ctl"); minBtn.type = "button"; minBtn.title = "Minimize";
+    const maxBtn = make("button", "□", "win-ctl"); maxBtn.type = "button"; maxBtn.title = "Maximize";
+    const closeBtn = make("button", "×", "win-ctl"); closeBtn.type = "button"; closeBtn.title = "Close";
+    actions.append(badgeBtn, minBtn, maxBtn, closeBtn);
+    titlebar.append(titleLeft, actions);
+
+    const body = make("div", null, "win-body");
+    const resizeGrip = make("div", null, "win-resize");
+    winEl.append(titlebar, body, resizeGrip);
+    desk.append(winEl);
+
+    const winObj = {
+      id,
+      title,
+      el: winEl,
+      titleText,
+      badgeBtn,
+      actions,
+      body,
+      proofSnap,
+      minimized: false,
+      maximized: false,
+      iframe: null,
+      bridgeToken: null,
+      storageScope: "app",
+      trustedFs: false,
+      fsAllowed: false,
+      openAllowed: false,
+      permQueue: [],
+      permActive: false,
+      onRuntimeError: null,
+      onTelemetry: null,
+    };
+    windowsById.set(id, winObj);
+    focusWindow(id);
+    refreshEmptyState();
+
+    badgeBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      openInspector(winObj.proofSnap);
+    });
+
+    winEl.addEventListener("pointerdown", (ev) => {
+      focusWindow(id);
+      if (winObj.iframe && !winObj.iframe.hidden && !ev.target.closest("input,textarea,button")) {
+        focusIframeLater(winObj.iframe);
+      }
+    });
+
+    minBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      winObj.minimized = true;
+      winEl.classList.add("minimized");
+      renderMinimizedDock();
+    });
+    maxBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      winObj.maximized = !winObj.maximized;
+      winEl.classList.toggle("maximized", winObj.maximized);
+      focusWindow(id);
+    });
+    closeBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      windowsById.delete(id);
+      winEl.remove();
+      renderMinimizedDock();
+      refreshEmptyState();
+    });
+
+    // Pointer dragging via titlebar
+    titlebar.addEventListener("pointerdown", (ev) => {
+      if (ev.target.closest("button") || winObj.maximized) return;
+      focusWindow(id);
+      const startX = ev.clientX, startY = ev.clientY;
+      const origLeft = winEl.offsetLeft, origTop = winEl.offsetTop;
+      titlebar.setPointerCapture(ev.pointerId);
+      const onMove = (m) => {
+        const dRect = desk.getBoundingClientRect();
+        const nx = Math.max(0, Math.min(dRect.width - 120, origLeft + (m.clientX - startX)));
+        const ny = Math.max(0, Math.min(dRect.height - 40, origTop + (m.clientY - startY)));
+        winEl.style.left = `${nx}px`;
+        winEl.style.top = `${ny}px`;
+      };
+      const onUp = () => {
+        titlebar.removeEventListener("pointermove", onMove);
+        titlebar.removeEventListener("pointerup", onUp);
+      };
+      titlebar.addEventListener("pointermove", onMove);
+      titlebar.addEventListener("pointerup", onUp);
+    });
+
+    // Pointer resize via bottom-right corner
+    resizeGrip.addEventListener("pointerdown", (ev) => {
+      if (winObj.maximized) return;
+      ev.stopPropagation();
+      focusWindow(id);
+      const startX = ev.clientX, startY = ev.clientY;
+      const origW = winEl.offsetWidth, origH = winEl.offsetHeight;
+      resizeGrip.setPointerCapture(ev.pointerId);
+      const onMove = (m) => {
+        winEl.style.width = `${Math.max(300, origW + (m.clientX - startX))}px`;
+        winEl.style.height = `${Math.max(220, origH + (m.clientY - startY))}px`;
+      };
+      const onUp = () => {
+        resizeGrip.removeEventListener("pointermove", onMove);
+        resizeGrip.removeEventListener("pointerup", onUp);
+      };
+      resizeGrip.addEventListener("pointermove", onMove);
+      resizeGrip.addEventListener("pointerup", onUp);
+    });
+
+    return winObj;
+  }
+
+  function setWindowProof(winObj, res, snap) {
+    winObj.proofSnap = snap;
+    winObj.badgeBtn.textContent = formatWindowBadge(res);
+    winObj.badgeBtn.className = "pill click " + (res.mode === 1 ? "ok" : "warn");
+    winObj.badgeBtn.hidden = false;
+  }
+
+  function requestWindowCapability(winObj, capKind, description) {
+    if (winObj.trustedFs) return Promise.resolve(true);
+    if (capKind === "fs" && winObj.fsAllowed) return Promise.resolve(true);
+    if (capKind === "openApp" && winObj.openAllowed) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      winObj.permQueue.push({ capKind, description, resolve });
+      drainPermQueue(winObj);
+    });
+  }
+
+  function drainPermQueue(winObj) {
+    if (winObj.permActive || !winObj.permQueue.length) return;
+    const item = winObj.permQueue.shift();
+    winObj.permActive = true;
+    const bar = make("div", null, "perm-bar");
+    const txt = make("span", `Permission request (${winObj.title}): ${item.description}`);
+    const acts = make("div", null, "perm-acts");
+    const allowOnce = make("button", "Allow Once", "secondary"); allowOnce.type = "button";
+    const allowWin = make("button", "Allow Window"); allowWin.type = "button";
+    const deny = make("button", "Deny", "secondary"); deny.type = "button";
+    allowOnce.style.padding = allowWin.style.padding = deny.style.padding = "3px 8px";
+    allowOnce.style.fontSize = allowWin.style.fontSize = deny.style.fontSize = "0.73rem";
+    const finish = (ok, remember) => {
+      if (ok && remember) {
+        if (item.capKind === "fs") winObj.fsAllowed = true;
+        if (item.capKind === "openApp") winObj.openAllowed = true;
+      }
+      bar.remove();
+      winObj.permActive = false;
+      item.resolve(ok);
+      drainPermQueue(winObj);
+    };
+    allowOnce.onclick = () => finish(true, false);
+    allowWin.onclick = () => finish(true, true);
+    deny.onclick = () => finish(false, false);
+    acts.append(allowOnce, allowWin, deny);
+    bar.append(txt, acts);
+    winObj.body.insertBefore(bar, winObj.body.firstChild);
+  }
+
+  function mountSandboxedHtml(winObj, rawHtml, storageScope) {
+    winObj.storageScope = storageScope || winObj.storageScope || "app";
+    winObj.iframe.srcdoc = buildSandboxedAppDoc(rawHtml, winObj.bridgeToken, {
+      storageScope: winObj.storageScope,
+      initialStorage: getAppStorage(winObj.storageScope),
+    });
+  }
+
+  function slugifyTitle(title) {
+    return String(title || "app").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 32) || "app";
+  }
+
+  // ---- Immediate-Open Generative App Window (live build steps -> verified iframe)
+  function openGenerativeAppWindow({ title, prompt, maxNew = 2560, reset = true, initialHtml = null }) {
+    const winObj = createWindow({
+      title,
+      width: 760,
+      height: 560,
+      badgeText: initialHtml ? "saved app" : "building…",
+    });
+    winObj.badgeBtn.className = initialHtml ? "pill ok click" : "pill warn click";
+
+    const bridgeToken = hex(crypto.getRandomValues(new Uint8Array(16)));
+    winObj.bridgeToken = bridgeToken;
+    const scopeKey = "gen-" + slugifyTitle(title);
+    winObj.storageScope = scopeKey;
+
+    let currentRaw = initialHtml || "";
+    let showingSource = false;
+    let lastErrorInfo = null;
+
+    const srcToggle = make("button", "Source", "win-ctl");
+    srcToggle.type = "button";
+    srcToggle.style.width = "auto";
+    srcToggle.style.padding = "0 7px";
+    srcToggle.title = "Toggle HTML source";
+    srcToggle.hidden = true;
+
+    const saveBtn = make("button", "Save", "win-ctl");
+    saveBtn.type = "button";
+    saveBtn.style.width = "auto";
+    saveBtn.style.padding = "0 7px";
+    saveBtn.title = "Save to /home/user/apps and pin to Desktop";
+    saveBtn.hidden = true;
+
+    winObj.actions.insertBefore(saveBtn, winObj.actions.firstChild);
+    winObj.actions.insertBefore(srcToggle, winObj.actions.firstChild);
+
+    // Live build progress card shown immediately while H100 CC synthesizes & quotes
+    const buildCard = make("div", null, "build-card");
+    const buildHeading = make("strong", `Building “${title}” inside H100 Confidential Mode`);
+    const buildElapsed = make("span", "0.0s", "pill");
+    const stepLabels = [
+      "1. HPKE-sealing prompt to attested X25519 key",
+      "2. H100 CC Qwen3-4B synthesizing HTML5 app",
+      "3. Verifying Intel TDX & H100 P-384 quotes",
+      "4. Mounting locked sandbox iframe",
+    ];
+    const stepsBox = make("div", null, "build-steps");
+    const stepEls = stepLabels.map((txt) => {
+      const row = make("div", txt, "build-step");
+      stepsBox.append(row);
+      return row;
+    });
+    const buildRetry = make("button", "Retry", "secondary");
+    buildRetry.type = "button";
+    buildRetry.hidden = true;
+    buildCard.append(buildHeading, buildElapsed, stepsBox, buildRetry);
+
+    const truncBar = make("div", null, "trunc-bar");
+    truncBar.hidden = true;
+    const truncMsg = make("span", "Output hit the token limit and may be incomplete.");
+    const truncRetryBtn = make("button", "Retry with 3584 tok", "secondary");
+    truncRetryBtn.type = "button";
+    truncRetryBtn.style.padding = "3px 9px";
+    truncRetryBtn.style.fontSize = "0.75rem";
+    truncBar.append(truncMsg, truncRetryBtn);
+
+    const errBar = make("div", null, "err-bar");
+    errBar.hidden = true;
+    const errMsg = make("span", "Runtime error detected.");
+    const errFixBtn = make("button", "Auto-Fix with AI");
+    errFixBtn.type = "button";
+    errFixBtn.style.padding = "3px 9px";
+    errFixBtn.style.fontSize = "0.75rem";
+    errBar.append(errMsg, errFixBtn);
+
+    const iframe = document.createElement("iframe");
+    iframe.className = "win-frame";
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.setAttribute("referrerpolicy", "no-referrer");
+    iframe.hidden = true;
+    winObj.iframe = iframe;
+
+    const srcPre = make("pre", "", "win-source");
+    srcPre.hidden = true;
+
+    const refineBar = make("form", null, "win-refine");
+    refineBar.hidden = true;
+    const refineInput = document.createElement("input");
+    refineInput.type = "text";
+    refineInput.placeholder = "Refine this app (continues KV)…";
+    const refineBtn = make("button", "Refine");
+    refineBtn.type = "submit";
+    refineBar.append(refineInput, refineBtn);
+
+    winObj.body.append(truncBar, errBar, buildCard, iframe, srcPre, refineBar);
+
+    winObj.onRuntimeError = (info) => {
+      lastErrorInfo = info;
+      errMsg.textContent = `Runtime error${info.line ? " (line " + info.line + ")" : ""}: ${info.message}`;
+      errBar.hidden = false;
+    };
+
+    srcToggle.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      showingSource = !showingSource;
+      iframe.hidden = showingSource;
+      srcPre.hidden = !showingSource;
+      srcToggle.textContent = showingSource ? "App" : "Source";
+    });
+
+    saveBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (!currentRaw) return;
+      const savePath = "/home/user/apps/" + slugifyTitle(title) + ".html";
+      vfsWrite(savePath, currentRaw);
+      const orig = saveBtn.textContent;
+      saveBtn.textContent = "Saved!";
+      setTimeout(() => { saveBtn.textContent = orig; }, 1400);
+    });
+
+    function showMountedHtml(html, truncated) {
+      currentRaw = html;
+      lastErrorInfo = null;
+      errBar.hidden = true;
+      srcPre.textContent = currentRaw;
+      mountSandboxedHtml(winObj, currentRaw, scopeKey);
+      buildCard.hidden = true;
+      iframe.hidden = false;
+      srcToggle.hidden = false;
+      saveBtn.hidden = false;
+      refineBar.hidden = false;
+      truncBar.hidden = !truncated;
+      focusIframeLater(iframe);
+    }
+
+    async function runBuild(tokensLimit, forceReset) {
+      buildCard.hidden = false;
+      buildRetry.hidden = true;
+      truncBar.hidden = true;
+      errBar.hidden = true;
+      iframe.hidden = true;
+      srcPre.hidden = true;
+      srcToggle.hidden = true;
+      saveBtn.hidden = true;
+      refineBar.hidden = true;
+
+      const t0 = performance.now();
+      const timer = setInterval(() => {
+        buildElapsed.textContent = `${((performance.now() - t0) / 1000).toFixed(1)}s`;
+      }, 100);
+
+      const setPhase = (idx) => {
+        stepEls.forEach((s, i) => {
+          s.className = "build-step" + (i < idx - 1 ? " done" : i === idx - 1 ? " active" : "");
+        });
+      };
+      setPhase(1);
+
+      try {
+        const { res, snap } = await runSealedTurn({
+          cmd: prompt,
+          osMode: 1,
+          reset: forceReset,
+          maxNew: tokensLimit,
+          onPhase: setPhase,
+        });
+        clearInterval(timer);
+        if (!windowsById.has(winObj.id)) return;
+
+        const analyzed = analyzeHtmlApp(res.text);
+        showMountedHtml(analyzed.html, analyzed.truncated);
+        setWindowProof(winObj, res, snap);
+      } catch (err) {
+        clearInterval(timer);
+        if (!windowsById.has(winObj.id)) return;
+        stepEls.forEach((s) => { if (s.classList.contains("active")) s.className = "build-step fail"; });
+        buildHeading.textContent = String(err && err.message ? err.message : err);
+        winObj.badgeBtn.className = "pill bad click";
+        winObj.badgeBtn.textContent = err && (err.busy || err.status === 503) ? "busy (503)" : "failed";
+        buildRetry.hidden = false;
+      }
+    }
+
+    async function runRefinePrompt(refineText, useReset = false) {
+      refineBtn.disabled = true;
+      refineInput.disabled = true;
+      errFixBtn.disabled = true;
+      try {
+        const tokensLimit = Number(el("spotMaxNew").value) || 2560;
+        const { res: r2, snap: s2 } = await runSealedTurn({
+          cmd: refineText,
+          osMode: 1,
+          reset: useReset,
+          maxNew: tokensLimit,
+        });
+        const analyzed = analyzeHtmlApp(r2.text);
+        showMountedHtml(analyzed.html, analyzed.truncated);
+        setWindowProof(winObj, r2, s2);
+        refineInput.value = "";
+      } catch (err) {
+        refineInput.placeholder = String(err && err.message ? err.message : err);
+      } finally {
+        refineBtn.disabled = false;
+        refineInput.disabled = false;
+        errFixBtn.disabled = false;
+      }
+    }
+
+    buildRetry.onclick = () => {
+      buildHeading.textContent = `Building “${title}” inside H100 Confidential Mode`;
+      runBuild(maxNew, reset);
+    };
+    truncRetryBtn.onclick = () => {
+      buildHeading.textContent = `Rebuilding “${title}” (3584 tok)…`;
+      runBuild(3584, true);
+    };
+    errFixBtn.onclick = () => {
+      const msg = lastErrorInfo
+        ? `${lastErrorInfo.message}${lastErrorInfo.line ? " at line " + lastErrorInfo.line : ""}`
+        : "runtime script error";
+      const cmd = initialHtml
+        ? `Fix this JavaScript runtime error (${msg}) in the following HTML5 app and output the complete fixed document:\n\n${currentRaw.slice(0, 3200)}`
+        : `Fix this JavaScript runtime error (${msg}) and output the complete working HTML5 document with non-overlapping HUD layout and clean state transitions.`;
+      runRefinePrompt(cmd, Boolean(initialHtml));
+    };
+
+    refineBar.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const refinePrompt = refineInput.value.trim();
+      if (!refinePrompt) return;
+      runRefinePrompt(initialHtml ? `${refinePrompt}\n\nBase HTML:\n${currentRaw.slice(0, 2800)}` : refinePrompt, Boolean(initialHtml));
+    });
+
+    if (initialHtml) {
+      const analyzed = analyzeHtmlApp(initialHtml);
+      showMountedHtml(analyzed.html, analyzed.truncated);
+    } else {
+      runBuild(maxNew, reset);
+    }
+    return winObj;
+  }
+
+  function openSandboxedFragmentWindow({ title, rawHtml, res, snap, storageScope = "fragment", trustedFs = false, aiRebuildPrompt = null }) {
+    const winObj = createWindow({
+      title,
+      width: 720,
+      height: 540,
+      badgeText: res ? formatWindowBadge(res) : (trustedFs ? "OS app · FS" : "flagship app"),
+      proofSnap: snap || null,
+    });
+    if (res) setWindowProof(winObj, res, snap);
+    winObj.trustedFs = Boolean(trustedFs);
+    const bridgeToken = hex(crypto.getRandomValues(new Uint8Array(16)));
+    winObj.bridgeToken = bridgeToken;
+
+    if (aiRebuildPrompt) {
+      const rebuildBtn = make("button", "Build AI", "win-ctl");
+      rebuildBtn.type = "button";
+      rebuildBtn.style.width = "auto";
+      rebuildBtn.style.padding = "0 7px";
+      rebuildBtn.title = "Synthesize a fresh custom version with Qwen3-4B (osMode=1)";
+      rebuildBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        openGenerativeAppWindow({
+          title: title + " (AI Build)",
+          prompt: aiRebuildPrompt,
+          maxNew: Number(el("spotMaxNew").value) || 2560,
+          reset: true,
+        });
+      };
+      winObj.actions.insertBefore(rebuildBtn, winObj.actions.firstChild);
+    }
+
+    const errBar = make("div", null, "err-bar");
+    errBar.hidden = true;
+    const errMsg = make("span", "");
+    errBar.append(errMsg);
+
+    const iframe = document.createElement("iframe");
+    iframe.className = "win-frame";
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.setAttribute("referrerpolicy", "no-referrer");
+    winObj.iframe = iframe;
+    winObj.body.append(errBar, iframe);
+    winObj.onRuntimeError = (info) => {
+      errMsg.textContent = `Runtime error: ${info.message}`;
+      errBar.hidden = false;
+    };
+    mountSandboxedHtml(winObj, rawHtml, storageScope);
+    focusIframeLater(iframe);
+    return winObj;
+  }
+
+  function openFlagshipAppWindow(entry) {
+    const winObj = openSandboxedFragmentWindow({
+      title: entry.title,
+      rawHtml: entry.html,
+      storageScope: entry.storageScope || entry.id,
+      trustedFs: Boolean(entry.trustedFs),
+      aiRebuildPrompt: entry.aiRebuildPrompt || null,
+    });
+    if (entry.width) winObj.el.style.width = `${Math.min(entry.width, (el("desktop").getBoundingClientRect().width || 960) - 130)}px`;
+    if (entry.height) winObj.el.style.height = `${Math.min(entry.height, (el("desktop").getBoundingClientRect().height || 660) - 24)}px`;
+    return winObj;
+  }
+
+  const openBuiltInNotesWindow = () => openFlagshipAppWindow(CATALOG.notes);
+
+  function openAssistantWindow(initialPrompt = null, initialMaxNew = 512, initialReset = true) {
+    const winObj = createWindow({ title: "Neural Assistant", width: 540, height: 460 });
+    let resetNext = initialReset;
+
+    const log = make("div", null, "scroll-pad");
+    const intro = make("div", null, "chat-msg");
+    intro.append(make("div", "system", "who"), make("div", "Multi-turn assistant in Qwen's 8K KV context. Replies are HPKE-sealed and attested per turn.", "txt"));
+    log.append(intro);
+
+    const bar = make("form", null, "win-refine");
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.placeholder = "Ask Neural Assistant (mention ~/file to attach context)…";
+    const ctxLbl = document.createElement("label");
+    ctxLbl.className = "check-row";
+    ctxLbl.style.fontSize = "0.75rem";
+    const ctxChk = document.createElement("input");
+    ctxChk.type = "checkbox";
+    ctxChk.checked = true;
+    ctxLbl.append(ctxChk, make("span", "~/files"));
+    const newBtn = make("button", "New", "secondary");
+    newBtn.type = "button";
+    const sendBtn = make("button", "Send");
+    sendBtn.type = "submit";
+    bar.append(inp, ctxLbl, newBtn, sendBtn);
+    winObj.body.append(log, bar);
+
+    newBtn.addEventListener("click", () => {
+      resetNext = true;
+      const note = make("div", null, "chat-msg");
+      note.append(make("div", "session", "who"), make("div", "Next message starts a fresh 8K context session.", "txt"));
+      log.append(note);
+      log.scrollTop = log.scrollHeight;
+    });
+
+    async function send(textPrompt, maxNew) {
+      const u = make("div", null, "chat-msg user");
+      u.append(make("div", "you", "who"), make("div", textPrompt, "txt"));
+      log.append(u);
+      log.scrollTop = log.scrollHeight;
+      sendBtn.disabled = true;
+      inp.disabled = true;
+      const payload = ctxChk.checked ? `${vfsWorkspaceHint(textPrompt)}\n\n${textPrompt}` : textPrompt;
+      try {
+        const { res, snap } = await runSealedTurn({ cmd: payload, osMode: 2, reset: resetNext, maxNew });
+        resetNext = false;
+        setWindowProof(winObj, res, snap);
+        const a = make("div", null, "chat-msg");
+        a.append(make("div", "unimlOS", "who"), make("div", res.text, "txt"));
+        const meta = make("div", `${formatWindowBadge(res)} · ${res.went.length} in / ${res.came.length} out`, "meta");
+        if (/<[a-z][\s\S]*>/i.test(res.text)) {
+          const prevBtn = make("button", "Open HTML in sandbox", "secondary");
+          prevBtn.type = "button";
+          prevBtn.style.padding = "2px 8px";
+          prevBtn.style.fontSize = "0.72rem";
+          prevBtn.onclick = () => openSandboxedFragmentWindow({ title: "Assistant Widget", rawHtml: res.text, res, snap });
+          meta.append(prevBtn);
+        }
+        a.append(meta);
+        log.append(a);
+      } catch (err) {
+        const e = make("div", null, "chat-msg");
+        e.append(make("div", "error", "who"), make("div", String(err && err.message ? err.message : err), "txt"));
+        log.append(e);
+      } finally {
+        log.scrollTop = log.scrollHeight;
+        sendBtn.disabled = false;
+        inp.disabled = false;
+        inp.focus();
+      }
+    }
+
+    bar.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const q = inp.value.trim();
+      if (!q) return;
+      inp.value = "";
+      send(q, Number(el("spotMaxNew").value) || 512);
+    });
+
+    if (initialPrompt) send(initialPrompt, initialMaxNew);
+    return winObj;
+  }
+
+  function openTerminalWindow(initialCmd = null, initialMaxNew = 512, initialReset = true) {
+    const winObj = createWindow({ title: "Linux Terminal (user@uniml:~$)", width: 610, height: 430 });
+    let resetNext = initialReset;
+    const hist = [];
+    let hIdx = -1;
+
+    const wrap = make("div", null, "term-wrap");
+    const log = make("div", null, "term-log");
+    const addEntry = (cls, cmd, out, meta) => {
+      const e = make("div", null, "term-entry " + cls);
+      if (cmd != null) e.append(make("div", "user@uniml:~$ " + cmd, "cmd"));
+      if (out != null) e.append(make("div", out, "out"));
+      if (meta) e.append(make("div", meta, "meta"));
+      log.append(e);
+      log.scrollTop = log.scrollHeight;
+    };
+    addEntry("sys", null, "Ubuntu Linux simulation inside H100 CC. Every command is HPKE-sealed and attested.", null);
+
+    const chips = make("div", null, "term-chips");
+    for (const c of ["uname -a", "ls -la /", "cat /etc/os-release", "free -h", 'python3 -c "print(2**32)"']) {
+      const b = make("button", c, "chip");
+      b.type = "button";
+      b.onclick = () => runCmd(c, 512);
+      chips.append(b);
+    }
+    const syncChip = make("button", "Sync ~/vfs", "chip");
+    syncChip.type = "button";
+    syncChip.onclick = () => {
+      const summary = vfsList("/home/user").map((f) => `mkdir -p ${JSON.stringify(f.path.split("/").slice(0, -1).join("/") || "/home/user")}; cat <<'EOF' > ${JSON.stringify(f.path)}\n${vfsRead(f.path).content}\nEOF`).join("\n");
+      runCmd(summary, 256);
+    };
+    const resetChip = make("button", "New session", "chip");
+    resetChip.type = "button";
+    resetChip.onclick = () => {
+      resetNext = true;
+      addEntry("sys", null, "[next command starts a fresh OS session]", null);
+    };
+    chips.append(syncChip, resetChip);
+
+    const inputRow = make("div", null, "term-input");
+    inputRow.append(make("span", "user@uniml:~$", "cmd"));
+    const ta = document.createElement("textarea");
+    ta.rows = 1;
+    ta.placeholder = "Enter command…";
+    ta.spellcheck = false;
+    const runBtn = make("button", "Send");
+    runBtn.type = "button";
+    inputRow.append(ta, runBtn);
+
+    wrap.append(log, chips, inputRow);
+    winObj.body.append(wrap);
+
+    async function runCmd(cmd, maxNew) {
+      hist.unshift(cmd);
+      hIdx = -1;
+      ta.disabled = true;
+      runBtn.disabled = true;
+      try {
+        const { res, snap } = await runSealedTurn({ cmd, osMode: 0, reset: resetNext, maxNew });
+        resetNext = false;
+        setWindowProof(winObj, res, snap);
+        addEntry("turn", cmd, res.text, `${formatWindowBadge(res)} · ${res.went.length} in / ${res.came.length} out · ${res.pace}`);
+      } catch (err) {
+        addEntry("err", cmd, String(err && err.message ? err.message : err), null);
+      } finally {
+        ta.disabled = false;
+        runBtn.disabled = false;
+        ta.focus();
+      }
+    }
+
+    runBtn.onclick = () => {
+      const cmd = ta.value.trim();
+      if (!cmd) return;
+      ta.value = "";
+      runCmd(cmd, 512);
+    };
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        runBtn.click();
+      } else if (e.key === "ArrowUp" && ta.selectionStart === 0 && hIdx + 1 < hist.length) {
+        e.preventDefault();
+        ta.value = hist[++hIdx];
+      } else if (e.key === "ArrowDown" && ta.selectionStart === ta.value.length) {
+        e.preventDefault();
+        ta.value = hIdx > 0 ? hist[--hIdx] : (hIdx = -1, "");
+      }
+    });
+
+    if (initialCmd) runCmd(initialCmd, initialMaxNew);
+    return winObj;
+  }
+
+  function openStudioWindow() {
+    const winObj = createWindow({ title: "App Studio · 1-Click Generative Apps", width: 620, height: 450 });
+    const pad = make("div", null, "scroll-pad");
+    pad.append(make("p", "Click any preset to synthesize a verified, sandboxed HTML5 app in H100 CC mode:", null));
+    const grid = make("div", null, "studio-grid");
+    for (const item of ALL_SUGGESTIONS) {
+      const card = make("button", null, "preset-card");
+      card.type = "button";
+      card.append(make("b", item.label), make("span", item.prompt.slice(0, 72) + "…"));
+      card.onclick = () => launchSuggestion(item);
+      grid.append(card);
+    }
+    pad.append(grid);
+    winObj.body.append(pad);
+    return winObj;
+  }
+
+  function openTelemetryWindow() {
+    const winObj = createWindow({ title: "Trust & Telemetry", width: 540, height: 420 });
+    const pad = make("div", null, "scroll-pad");
+    winObj.body.append(pad);
+
+    const draw = () => {
+      const facts = make("div", null, "facts");
+      const addF = (k, v) => {
+        const d = make("div");
+        d.append(make("b", k));
+        const sp = make("span"); sp.append(make("code", v)); d.append(sp);
+        facts.append(d);
+      };
+      addF("Active model", activeModelName);
+      addF("GPU mode", activeMode === 1 ? "1 (H100 Confidential Computing)" : activeMode === 0 ? "0 (Ordinary)" : "unattested");
+      addF("KV context", `${kvPos} / ${kvMost} tokens`);
+      if (lastKeySnapshot && lastKeySnapshot.result.quoteFields) {
+        const q = lastKeySnapshot.result.quoteFields;
+        addF("TDX MRTD", q.MRTD || "—");
+        addF("TDX RTMR1", q.RTMR1 || "—");
+      }
+      if (lastKeySnapshot && lastKeySnapshot.result.gpu) {
+        const g = lastKeySnapshot.result.gpu;
+        addF("NVIDIA chain", g.certNames.join(" → "));
+        addF("SPDM blocks", `${g.numBlocks} (${g.nonzeroBlocks} non-zero)`);
+      }
+
+      const histTitle = make("div", "Verified Turns", "section-title");
+      const rows = make("div", null, "rows");
+      if (!turnLog.length) {
+        const r = make("div", null, "row");
+        r.append(make("div", "none", "mark"), make("div", "No turns executed yet."));
+        rows.append(r);
+      } else {
+        for (const t of turnLog) {
+          const r = make("div", null, "row");
+          r.append(make("div", "m=" + t.osMode, "mark"));
+          const c = make("div");
+          c.append(make("b", `${t.time} · ${t.cmd}`), make("span", `${t.badge} · ${t.went} in / ${t.came} out · ${t.pace}`));
+          r.append(c);
+          rows.append(r);
+        }
+      }
+      pad.replaceChildren(facts, histTitle, rows);
+    };
+    winObj.onTelemetry = draw;
+    draw();
+    return winObj;
+  }
+
+  function refreshTelemetryWindows() {
+    for (const w of windowsById.values()) {
+      if (w.onTelemetry) w.onTelemetry();
+    }
+  }
+
+  function launchPrompt({ prompt, osMode, maxNew, reset, customTitle = null }) {
+    if (osMode === 1) {
+      const title = customTitle || (prompt.length > 36 ? prompt.slice(0, 36) + "…" : prompt);
+      return openGenerativeAppWindow({ title, prompt, maxNew, reset });
+    }
+    if (osMode === 2) {
+      return openAssistantWindow(prompt, maxNew, reset);
+    }
+    return openTerminalWindow(prompt, maxNew, reset);
+  }
+
+  function launchSuggestion(item) {
+    const maxNew = Number(el("spotMaxNew").value) || 2560;
+    return launchPrompt({ prompt: item.prompt, osMode: 1, maxNew, reset: true, customTitle: item.label });
+  }
+
+  function renderSuggestions() {
+    const slice = [];
+    for (let i = 0; i < 8; i++) {
+      slice.push(ALL_SUGGESTIONS[(suggestOffset + i) % ALL_SUGGESTIONS.length]);
+    }
+    el("suggestPills").replaceChildren(...slice.map((item) => {
+      const b = make("button", item.label, "suggest-pill");
+      b.type = "button";
+      b.title = item.prompt;
+      b.onclick = () => launchSuggestion(item);
+      return b;
+    }));
+  }
+
+  // ---- Strict postMessage Bridge for sandbox="allow-scripts" iframes
+  window.addEventListener("message", async (ev) => {
+    const d = ev.data;
+    if (!d || typeof d.type !== "string" || !d.type.startsWith("unimlOS:")) return;
+
+    let owner = null;
+    for (const w of windowsById.values()) {
+      if (w.iframe && ev.source === w.iframe.contentWindow && typeof d.token === "string" && d.token === w.bridgeToken) {
+        owner = w;
+        break;
+      }
+    }
+    if (!owner) return; // Reject spoofed source or mismatched bridgeToken
+
+    const reply = (payload) => {
+      if (owner.iframe && owner.iframe.contentWindow) {
+        owner.iframe.contentWindow.postMessage({ type: "unimlOS:reply", id: d.id, token: owner.bridgeToken, ...payload }, "*");
+      }
+    };
+
+    if (d.type === "unimlOS:runtimeError") {
+      if (owner.onRuntimeError) owner.onRuntimeError(d);
+      return;
+    }
+
+    if (d.type === "unimlOS:storage") {
+      mutateAppStorage(owner.storageScope || "app", d.op, d.key, d.val);
+      return;
+    }
+
+    if (d.type === "unimlOS:kv") {
+      const key = String(d.key ?? "");
+      if (!key) return reply({ ok: false, error: "empty key" });
+      if (d.op === "get") {
+        return reply({ ok: true, value: sessionKv.has(key) ? sessionKv.get(key) : null });
+      }
+      if (d.op === "set") {
+        sessionKv.set(key, d.val === undefined ? null : d.val);
+        saveJsonStore("unimlOS.sessionKv.v1", Object.fromEntries(sessionKv.entries()));
+        return reply({ ok: true, value: true });
+      }
+      return reply({ ok: false, error: "unknown kv op" });
+    }
+
+    if (d.type === "unimlOS:fs") {
+      try {
+        const cleanPath = normalizeVfsPath(d.path || "/home/user");
+        const allowed = await requestWindowCapability(owner, "fs", `${d.op} ${cleanPath}`);
+        if (!allowed) return reply({ ok: false, error: "filesystem permission denied" });
+        if (d.op === "list") return reply({ ok: true, value: vfsList(cleanPath) });
+        if (d.op === "read") return reply({ ok: true, value: vfsRead(cleanPath) });
+        if (d.op === "write") return reply({ ok: true, value: vfsWrite(cleanPath, d.content) });
+        if (d.op === "rm") return reply({ ok: true, value: vfsRm(cleanPath) });
+        return reply({ ok: false, error: "unknown fs op" });
+      } catch (err) {
+        return reply({ ok: false, error: String(err && err.message ? err.message : err) });
+      }
+    }
+
+    if (d.type === "unimlOS:openApp") {
+      const prompt = String(d.prompt || "").trim();
+      if (!prompt) return reply({ ok: false, error: "openApp requires a non-empty prompt" });
+      const title = d.title ? String(d.title).slice(0, 48) : null;
+      const allowed = await requestWindowCapability(owner, "openApp", `open app window “${title || "AI App"}”`);
+      if (!allowed) return reply({ ok: false, error: "openApp permission denied" });
+      launchPrompt({ prompt, osMode: 1, maxNew: Number(el("spotMaxNew").value) || 2560, reset: true, customTitle: title });
+      return reply({ ok: true, value: true });
+    }
+
+    if (d.type === "unimlOS:ask") {
+      try {
+        const maxNew = Math.max(1, Math.min(3584, Number(d.maxNew) || 512));
+        const osMode = Number.isInteger(d.osMode) && d.osMode >= 0 && d.osMode <= 3 ? d.osMode : 2;
+        const { res, snap } = await runSealedTurn({
+          cmd: String(d.prompt || ""),
+          osMode,
+          reset: Boolean(d.reset),
+          maxNew,
+        });
+        setWindowProof(owner, res, snap);
+        reply({ ok: true, text: res.text, pace: res.pace, pos: kvPos, most: kvMost });
+      } catch (err) {
+        reply({ ok: false, error: err && (err.busy || err.status === 503) ? "Guest busy (503) — please retry in a moment." : String(err && err.message ? err.message : err) });
+      }
+    }
+  });
+
+  // ---- UI Wire-up
+  el("connect").addEventListener("click", connectAndAttest);
+  el("trustPill").addEventListener("click", () => openInspector(null));
+  el("drawerClose").addEventListener("click", closeInspector);
+  el("drawerBackdrop").addEventListener("click", closeInspector);
+
+  el("optsBtn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    el("optsPopover").classList.toggle("open");
+  });
+  document.addEventListener("click", (ev) => {
+    if (!ev.target.closest(".opts-wrap")) el("optsPopover").classList.remove("open");
+  });
+  el("openInspectorFromOpts").addEventListener("click", () => {
+    el("optsPopover").classList.remove("open");
+    openInspector(null);
+  });
+
+  el("fillQwen4B").addEventListener("click", () => {
+    const m = KNOWN_MODELS["qwen3-4b"];
+    el("pinWeights").value = m.weights || "";
+    el("pinTokens").value = m.tokens;
+    el("pinFirmware").value = m.firmware;
+  });
+  el("fillQwen06").addEventListener("click", () => {
+    const m = KNOWN_MODELS["qwen3-0.6b"];
+    el("pinWeights").value = m.weights;
+    el("pinTokens").value = m.tokens;
+    el("pinFirmware").value = m.firmware;
+  });
+  el("clearPins").addEventListener("click", () => {
+    el("pinRtmr1").value = "";
+    el("pinWeights").value = "";
+    el("pinTokens").value = "";
+    el("pinFirmware").value = "";
+  });
+
+  const submitSpotlight = () => {
+    const prompt = el("spotInput").value.trim();
+    if (!prompt) return;
+    const osMode = Number(el("spotMode").value);
+    const maxNew = osMode === 1 ? (Number(el("spotMaxNew").value) || 2560) : Math.min(Number(el("spotMaxNew").value) || 512, 1536);
+    const reset = el("spotFreshKv").checked;
+    el("spotInput").value = "";
+    launchPrompt({ prompt, osMode, maxNew, reset });
+  };
+  el("spotRun").addEventListener("click", submitSpotlight);
+  el("spotInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); submitSpotlight(); }
+  });
+
+  el("shuffleBtn").addEventListener("click", () => {
+    suggestOffset = (suggestOffset + 4) % ALL_SUGGESTIONS.length;
+    renderSuggestions();
+  });
+
+  el("welcomeDismiss").addEventListener("click", () => {
+    welcomeDismissed = true;
+    refreshEmptyState();
+  });
+
+  el("cascadeBtn").addEventListener("click", cascadeWindows);
+  el("dockStudio").addEventListener("click", openStudioWindow);
+  el("iconStudio").addEventListener("click", openStudioWindow);
+  el("dockNotes").addEventListener("click", openBuiltInNotesWindow);
+  el("iconNotes").addEventListener("click", openBuiltInNotesWindow);
+  el("emptyNotes").addEventListener("click", openBuiltInNotesWindow);
+  el("dockFiles").addEventListener("click", () => openFlagshipAppWindow(CATALOG.files));
+  el("iconFiles").addEventListener("click", () => openFlagshipAppWindow(CATALOG.files));
+  el("emptyFiles").addEventListener("click", () => openFlagshipAppWindow(CATALOG.files));
+  el("dockAssistant").addEventListener("click", () => openAssistantWindow());
+  el("iconAssistant").addEventListener("click", () => openAssistantWindow());
+  el("dockTerminal").addEventListener("click", () => openTerminalWindow());
+  el("iconTerminal").addEventListener("click", () => openTerminalWindow());
+  el("emptyTerm").addEventListener("click", () => openTerminalWindow());
+  el("dockTelemetry").addEventListener("click", openTelemetryWindow);
+  el("iconTelemetry").addEventListener("click", openTelemetryWindow);
+  el("iconSnake").addEventListener("click", () => openFlagshipAppWindow(CATALOG.snake));
+  el("emptySnake").addEventListener("click", () => launchSuggestion(PRIMARY_SUGGESTIONS[0]));
+  el("iconSynth").addEventListener("click", () => openFlagshipAppWindow(CATALOG.synth));
+
+  renderPinnedIcons();
+  renderSuggestions();
+  renderWindowTaskbar();
+  updateKv(0, 8192);
+  connectAndAttest();
+})();
+</script>
+</body>
+</html>

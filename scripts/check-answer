@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+"""Checks an answer or sealing key that was asked for with proof (Uniml/Proof.lean).
+
+Answer mode:
+    scripts/check-answer CHALLENGE-HEX MAX-NEW QUESTION ANSWER-FILE
+        [--weights FILE] [--tokens FILE] [--firmware-gsp FILE]
+        [--image BOOTX64.EFI] [--firmware OVMF.fd]
+        [--quote-out FILE] [--verifier check-quote.mjs]
+        [--reply-key HEX] [--require-cc] [--gpu-rim FILE]
+
+Key attestation mode:
+    scripts/check-answer --key CHALLENGE-HEX ANSWER-FILE
+        [--weights FILE] [--tokens FILE] [--firmware-gsp FILE]
+        [--image BOOTX64.EFI] [--firmware OVMF.fd]
+        [--quote-out FILE] [--verifier check-quote.mjs]
+        [--require-cc] [--gpu-rim FILE]
+
+ANSWER-FILE is what the machine said: among its lines one that begins "statement: ",
+"sealed-answer: ", or "key-statement: ", optional "gpu-chain: ", "gpu-signed: ",
+"gpu-signature: ", and one that begins "report: " or "quote: ", each followed by hex.
+
+What is checked, in order:
+
+  1. For a sealed answer ("sealed-answer: "), opens the HPKE envelope (RFC 9180 Base,
+     X25519 / HKDF-SHA-256 / ChaCha20-Poly1305) with --reply-key and AAD = challenge.
+  2. The 64 bytes the report or quote carries are SHA-256 of what was asked and SHA-256
+     of the statement (or key-statement).
+  3. The statement is parsed (UNIMLANS1, UNIMLANS2, or UNIMLKEY1). With --weights,
+     --tokens, and --firmware-gsp, the hashes are compared with those of the files named.
+  4. In confidential mode (mode = 1, required by --require-cc): the GPU SPDM certificate
+     chain (L1 -> L2 -> L3 -> IK -> AK) is verified up to NVIDIA's Device Identity CA
+     root, the AK P-384 ECDSA signature over SHA-384(gpu-signed) is verified, the chain
+     and measurement hashes match the statement, and the DMTF measurement blocks are
+     parsed (and checked against --gpu-rim if given).
+  5. With a quote and --verifier (silo-os evm/demo/check-quote.mjs, run with node): the
+     quote's signatures up to Intel's root, and that the trust domain was not in debug mode.
+  6. The measurements are printed. With --image, the application's Authenticode SHA-384
+     is replayed into RTMR1 and compared against the quote.
+
+What none of this says is in THREAT_MODEL.md: with the card in ordinary mode (mode = 0)
+the statement is the guest's word for what it sent the card and what came back. Exit
+status 0 only if every check that was asked for holds.
+"""
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import struct
+import subprocess
+import sys
+
+TAG_ANS1 = b"UNIMLANS1"
+TAG_ANS2 = b"UNIMLANS2"
+TAG_KEY1 = b"UNIMLKEY1"
+INFO_QUESTION = b"uniml sealed question v1"
+INFO_ANSWER = b"uniml sealed answer v1"
+
+# NVIDIA GH100 built-in certificates (DER, from Uniml/Gpu/SpdmConstants.lean):
+# L1: NVIDIA Device Identity CA (527 B), L2: NVIDIA GH100 Identity (654 B),
+# L3: NVIDIA GH100 Provisioner ICA 1 (686 B).
+NVIDIA_L1_DER = bytes.fromhex(
+    "3082020b30820190a00302010202102d3670b1ca100411c1fec0e82a065b54300a06082a8648ce3d0403033035312230"
+    "2006035504030c194e564944494120446576696365204964656e74697479204341310f300d060355040a0c064e564944"
+    "49413020170d3231313130353030303030305a180f39393939313233313233353935395a30353122302006035504030c"
+    "194e564944494120446576696365204964656e74697479204341310f300d060355040a0c064e56494449413076301006"
+    "072a8648ce3d020106052b81040022036200040e4c14a33bf8a5626658db4129607e4cbf4519c4412716f4d0d917c497"
+    "8005bdeabeaefd57bc66082d718a4f8b6052e1516ee8a7c422b84de857071bb58fd395bea0cfa1c63ee7c80d6bd63901"
+    "d91cbbd187d3857dc16b5cceaf238ff8c27dbda3633061300f0603551d130101ff040530030101ff300e0603551d0f01"
+    "01ff040403020106301d0603551d0e041604145785ff83f263cc657d68b73a5bf48d4acbfb495f301f0603551d230418"
+    "301680145785ff83f263cc657d68b73a5bf48d4acbfb495f300a06082a8648ce3d04030303690030660231008f785337"
+    "4c04ac29055a4fef12d2c3bdbbdecf5460a913d77f238d884fb93751438b491feabc9ca754e0f5bd02955dfd023100be"
+    "118e79598a0306fb36c0f007d46c382db73050df1009f7fc6c5995e19c63091af85974cb14704a8db7e77864815b00"
+)
+NVIDIA_L2_DER = bytes.fromhex(
+    "3082028a30820210a00302010202104c255ede3bd001bf3f4a3b605fca898a300a06082a8648ce3d0403033035312230"
+    "2006035504030c194e564944494120446576696365204964656e74697479204341310f300d060355040a0c064e564944"
+    "49413020170d3232303131323030303030305a180f39393939313233313233353935395a303d311e301c06035504030c"
+    "154e5649444941204748313030204964656e74697479311b3019060355040a0c124e564944494120436f72706f726174"
+    "696f6e3076301006072a8648ce3d020106052b8104002203620004fa983eb4352e20b95920b939c20db660427d3a1e9c"
+    "c8f72cbf722f81159c5782de64ad694c2a100c8a65674138aac2c6dc6d38a71b1b321c5baa48b3f69aa54d5dabb6e560"
+    "4a622a9d26245358d65ec3d2f6854b08613c5512e5d49beac8ec54a381da3081d7300f0603551d130101ff0405300301"
+    "01ff300e0603551d0f0101ff040403020106303b0603551d1f043430323030a02ea02c862a687474703a2f2f63726c2e"
+    "6e6469732e6e76696469612e636f6d2f63726c2f6c312d726f6f742e63726c303706082b06010505070101042b302930"
+    "2706082b06010505073001861b687474703a2f2f6f6373702e6e6469732e6e76696469612e636f6d301d0603551d0e04"
+    "1604140742a0eb039c80607ba14161994dae25f7c29b1e301f0603551d230418301680145785ff83f263cc657d68b73a"
+    "5bf48d4acbfb495f300a06082a8648ce3d0403030368003065023100f210867bde171608acfcc1a95893d88df849f4b8"
+    "2465859e4ff551c7668099a9fbb97aac7fc2e2ac709ed61281e62b95023076342ea1f1e785dd512f4f4e04edf8e7ae89"
+    "0bd6d8028b13ffce9c0a88e21a384b9da97d849387d274bf96b6daa1ce5a"
+)
+NVIDIA_L3_DER = bytes.fromhex(
+    "308202aa3082022fa00302010202106afe7184f92232c8df7b242261776e56300a06082a8648ce3d040303303d311e30"
+    "1c06035504030c154e5649444941204748313030204964656e74697479311b3019060355040a0c124e56494449412043"
+    "6f72706f726174696f6e3020170d3232303330313030303030305a180f39393939313233313233353935395a30533127"
+    "302506035504030c1e4e56494449412047483130302050726f766973696f6e6572204943412031311b3019060355040a"
+    "0c124e564944494120436f72706f726174696f6e310b30090603550406130255533076301006072a8648ce3d02010605"
+    "2b8104002203620004cd4756aa39f53a55e12df14e280153821a86f90df3178c604816d9b14132598082deb2a313d367"
+    "a3cf19a41431f393a8d0f92a3f6770a0c54d4d032fe5cbf2f632da4ef4935d9c0dd8740713dbbbc7b04862b5a2d2c1b7"
+    "e6ad4824d48e18ee4ba381db3081d8300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106"
+    "303c0603551d1f043530333031a02fa02d862b687474703a2f2f63726c2e6e6469732e6e76696469612e636f6d2f6372"
+    "6c2f6c322d67683130302e63726c303706082b06010505070101042b3029302706082b06010505073001861b68747470"
+    "3a2f2f6f6373702e6e6469732e6e76696469612e636f6d301d0603551d0e041604142968cb162cd0779572a2791003e6"
+    "9eba0ccc0a94301f0603551d230418301680140742a0eb039c80607ba14161994dae25f7c29b1e300a06082a8648ce3d"
+    "0403030369003066023100cad010abe3d0cd278f18879c2edfcf1b6627c317102c8944b85357c69a925916109b3831fa"
+    "991c1c331a7a10e6b266e6023100d8293c8d736171585ba11ed74213796ce12ed22277a1744ad364dba117299ce1838c"
+    "e9594b59363f08cfab7ac8e3ab14"
+)
+
+# --- RFC 9180 HPKE Base (X25519 0x0020, HKDF-SHA-256 0x0001, ChaCha20-Poly1305 0x0003) ---
+
+HPKE_KEM_SUITE = b"KEM" + struct.pack(">H", 0x0020)
+HPKE_SUITE = b"HPKE" + struct.pack(">HHH", 0x0020, 0x0001, 0x0003)
+
+
+def _hkdf_extract(salt, ikm):
+    return hmac.new(salt if salt else bytes(32), ikm, hashlib.sha256).digest()
+
+
+def _hkdf_expand(prk, info, length):
+    out = bytearray()
+    t = b""
+    counter = 1
+    while len(out) < length:
+        t = hmac.new(prk, t + info + bytes([counter]), hashlib.sha256).digest()
+        out.extend(t)
+        counter += 1
+    return bytes(out[:length])
+
+
+def _labeled_extract(suite, salt, label, ikm):
+    return _hkdf_extract(salt, b"HPKE-v1" + suite + label + ikm)
+
+
+def _labeled_expand(suite, prk, label, info, length):
+    return _hkdf_expand(prk, struct.pack(">H", length) + b"HPKE-v1" + suite + label + info, length)
+
+
+def _hpke_keys(dh, enc, recipient_pub, info):
+    if dh == bytes(32):
+        raise ValueError("all-zero X25519 shared secret")
+    eae_prk = _labeled_extract(HPKE_KEM_SUITE, b"", b"eae_prk", dh)
+    shared = _labeled_expand(HPKE_KEM_SUITE, eae_prk, b"shared_secret", enc + recipient_pub, 32)
+    psk_id_hash = _labeled_extract(HPKE_SUITE, b"", b"psk_id_hash", b"")
+    info_hash = _labeled_extract(HPKE_SUITE, b"", b"info_hash", info)
+    context = b"\x00" + psk_id_hash + info_hash
+    secret = _labeled_extract(HPKE_SUITE, shared, b"secret", b"")
+    key = _labeled_expand(HPKE_SUITE, secret, b"key", context, 32)
+    nonce = _labeled_expand(HPKE_SUITE, secret, b"base_nonce", context, 12)
+    return key, nonce
+
+
+def hpke_seal(ephemeral_priv, recipient_pub, info, aad, plain):
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+    sk = X25519PrivateKey.from_private_bytes(ephemeral_priv)
+    enc = sk.public_key().public_bytes_raw()
+    dh = sk.exchange(X25519PublicKey.from_public_bytes(recipient_pub))
+    key, nonce = _hpke_keys(dh, enc, recipient_pub, info)
+    return enc, ChaCha20Poly1305(key).encrypt(nonce, plain, aad)
+
+
+def hpke_open(secret_priv, enc, info, aad, sealed, recipient_pub=None):
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+    if len(secret_priv) != 32 or len(enc) != 32 or len(sealed) < 16:
+        raise ValueError("invalid HPKE lengths")
+    sk = X25519PrivateKey.from_private_bytes(secret_priv)
+    pub = sk.public_key().public_bytes_raw() if recipient_pub is None else recipient_pub
+    dh = sk.exchange(X25519PublicKey.from_public_bytes(enc))
+    key, nonce = _hpke_keys(dh, enc, pub, info)
+    return ChaCha20Poly1305(key).decrypt(nonce, sealed, aad)
+
+
+# --- Parsing helpers ---
+
+def field(lines, name):
+    prefix = name + ": "
+    for line in lines:
+        if line.startswith(prefix):
+            return bytes.fromhex(line[len(prefix):].strip())
+    return None
+
+
+def read_statement(s):
+    """Parses UNIMLANS1 or UNIMLANS2 into a dict."""
+    if s.startswith(TAG_ANS1):
+        at = len(TAG_ANS1)
+        if len(s) < at + 64 + 12:
+            sys.exit("check-answer: UNIMLANS1 statement truncated")
+        weights, tokens = s[at:at + 32], s[at + 32:at + 64]
+        at += 64
+        lists = []
+        for _ in range(2):
+            if at + 4 > len(s):
+                sys.exit("check-answer: statement token list truncated")
+            n, = struct.unpack_from("<I", s, at)
+            if at + 4 + 4 * n > len(s):
+                sys.exit("check-answer: statement token list runs past end")
+            lists.append(list(struct.unpack_from(f"<{n}I", s, at + 4)))
+            at += 4 + 4 * n
+        if at + 4 > len(s):
+            sys.exit("check-answer: statement text length truncated")
+        n, = struct.unpack_from("<I", s, at)
+        text = s[at + 4:at + 4 + n]
+        if at + 4 + n != len(s):
+            sys.exit("check-answer: the statement's lengths do not add up")
+        return {
+            "version": 1, "mode": 0, "challenge": None,
+            "weights": weights, "tokens": tokens,
+            "firmware": None, "gpu_chain_hash": None, "gpu_meas_hash": None,
+            "went": lists[0], "came": lists[1], "text": text,
+        }
+    if s.startswith(TAG_ANS2):
+        at = len(TAG_ANS2)
+        if len(s) < at + 1 + 6 * 32 + 12:
+            sys.exit("check-answer: UNIMLANS2 statement truncated")
+        mode = s[at]
+        at += 1
+        challenge = s[at:at + 32]; at += 32
+        weights = s[at:at + 32]; at += 32
+        tokens = s[at:at + 32]; at += 32
+        firmware = s[at:at + 32]; at += 32
+        gpu_chain_hash = s[at:at + 32]; at += 32
+        gpu_meas_hash = s[at:at + 32]; at += 32
+        lists = []
+        for _ in range(2):
+            if at + 4 > len(s):
+                sys.exit("check-answer: statement token list truncated")
+            n, = struct.unpack_from("<I", s, at)
+            if at + 4 + 4 * n > len(s):
+                sys.exit("check-answer: statement token list runs past end")
+            lists.append(list(struct.unpack_from(f"<{n}I", s, at + 4)))
+            at += 4 + 4 * n
+        if at + 4 > len(s):
+            sys.exit("check-answer: statement text length truncated")
+        n, = struct.unpack_from("<I", s, at)
+        text = s[at + 4:at + 4 + n]
+        if at + 4 + n != len(s):
+            sys.exit("check-answer: the statement's lengths do not add up")
+        return {
+            "version": 2, "mode": mode, "challenge": challenge,
+            "weights": weights, "tokens": tokens,
+            "firmware": firmware, "gpu_chain_hash": gpu_chain_hash, "gpu_meas_hash": gpu_meas_hash,
+            "went": lists[0], "came": lists[1], "text": text,
+        }
+    sys.exit("check-answer: not a statement")
+
+
+def read_key_statement(s):
+    """Parses a 202-byte UNIMLKEY1 key attestation statement."""
+    if not s.startswith(TAG_KEY1) or len(s) != 202:
+        sys.exit(f"check-answer: not a UNIMLKEY1 key statement ({len(s)} bytes)")
+    at = len(TAG_KEY1)
+    seal_pub = s[at:at + 32]; at += 32
+    mode = s[at]; at += 1
+    weights = s[at:at + 32]; at += 32
+    tokens = s[at:at + 32]; at += 32
+    firmware = s[at:at + 32]; at += 32
+    gpu_chain_hash = s[at:at + 32]; at += 32
+    gpu_meas_hash = s[at:at + 32]
+    return {
+        "seal_pub": seal_pub, "mode": mode,
+        "weights": weights, "tokens": tokens, "firmware": firmware,
+        "gpu_chain_hash": gpu_chain_hash, "gpu_meas_hash": gpu_meas_hash,
+    }
+
+
+def read_reply_plain(plain):
+    """Parses sealed-answer plaintext: u32 pace_len || pace || statementV2."""
+    if len(plain) < 4:
+        raise ValueError("sealed reply too short")
+    pace_len, = struct.unpack_from("<I", plain, 0)
+    if 4 + pace_len > len(plain):
+        raise ValueError("sealed reply pace length out of range")
+    return plain[4:4 + pace_len], plain[4 + pace_len:]
+
+
+def measurements(report, quote):
+    """REPORTDATA and the measurement registers, from a report (1,024 bytes) or a quote."""
+    names = ["MRTD", "MRCONFIGID", "MROWNER", "MROWNERCONFIG", "RTMR0", "RTMR1", "RTMR2", "RTMR3"]
+    if quote is not None:
+        if len(quote) < 48 + 584:
+            sys.exit("check-answer: quote too short")
+        body = quote[48:48 + 584]
+        registers = {n: body[136 + 48 * i:184 + 48 * i] for i, n in enumerate(names)}
+        return body[520:584], registers
+    if len(report) != 1024:
+        sys.exit("check-answer: report is not 1,024 bytes")
+    registers = {n: report[528 + 48 * i:576 + 48 * i] for i, n in enumerate(names)}
+    return report[128:192], registers
+
+
+def authenticode_sha384(pe):
+    """The hash Authenticode defines for an unsigned PE32+ file, as firmware measures an application."""
+    at = struct.unpack_from("<I", pe, 0x3c)[0]
+    if pe[at:at + 4] != b"PE\0\0":
+        sys.exit("check-answer: the image is not a PE file")
+    sections, optional_size = struct.unpack_from("<H", pe, at + 6)[0], struct.unpack_from("<H", pe, at + 20)[0]
+    optional = at + 24
+    if struct.unpack_from("<H", pe, optional)[0] != 0x20b:
+        sys.exit("check-answer: the image is not PE32+")
+    checksum, certificates = optional + 64, optional + 112 + 8 * 4
+    headers_size = struct.unpack_from("<I", pe, optional + 60)[0]
+    h = hashlib.sha384()
+    h.update(pe[:checksum]); h.update(pe[checksum + 4:certificates]); h.update(pe[certificates + 8:headers_size])
+    table, done = optional + optional_size, headers_size
+    found = []
+    for i in range(sections):
+        size, where = struct.unpack_from("<II", pe, table + 40 * i + 16)
+        if size:
+            found.append((where, size))
+    for where, size in sorted(found):
+        h.update(pe[where:where + size]); done += size
+    h.update(pe[done:])
+    return h.digest()
+
+
+def extend(register, digest):
+    return hashlib.sha384(register + digest).digest()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.digest()
+
+
+def extract_fwimage_sha256(path):
+    """Hashes the GSP .fwimage section from an ELF (or .zst ELF), or raw bytes if not an ELF."""
+    if path.endswith(".zst"):
+        data = subprocess.run(["zstd", "-d", "-c", "-q", os.path.realpath(path)],
+                              check=True, stdout=subprocess.PIPE).stdout
+    else:
+        with open(path, "rb") as f:
+            data = f.read()
+    if not data.startswith(b"\x7fELF"):
+        return hashlib.sha256(data).digest()
+    if len(data) < 64 or data[4] != 2 or data[5] != 1:
+        sys.exit("check-answer: firmware ELF is not 64-bit little-endian")
+    shoff = struct.unpack_from("<Q", data, 40)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 58)
+    if shentsize != 64 or shstrndx >= shnum:
+        sys.exit("check-answer: unexpected ELF section table")
+    str_off, str_size = struct.unpack_from("<QQ", data, shoff + shstrndx * 64 + 24)
+    names = data[str_off:str_off + str_size]
+    for i in range(shnum):
+        ent = shoff + i * 64
+        name_off = struct.unpack_from("<I", data, ent)[0]
+        end = names.find(b"\x00", name_off)
+        name = names[name_off:end if end != -1 else len(names)]
+        if name == b".fwimage":
+            sec_off, sec_size = struct.unpack_from("<QQ", data, ent + 24)
+            return hashlib.sha256(data[sec_off:sec_off + sec_size]).digest()
+    sys.exit("check-answer: firmware ELF has no .fwimage section")
+
+
+# --- GPU SPDM certificate chain & measurement verification ---
+
+def parse_spdm_cert_chain(chain):
+    """Splits an SPDM certificate chain (52-byte header + root hash, then DER certs)."""
+    if len(chain) < 52:
+        raise ValueError("SPDM certificate chain shorter than 52 bytes")
+    declared_len = struct.unpack_from("<H", chain, 0)[0]
+    if declared_len != len(chain):
+        raise ValueError(f"SPDM certificate chain length header {declared_len} != actual {len(chain)}")
+    at = 52
+    certs = []
+    while at < len(chain):
+        if at + 4 > len(chain) or chain[at] != 0x30 or chain[at + 1] != 0x82:
+            raise ValueError(f"non-DER bytes after certificate {len(certs)}")
+        size = 4 + (chain[at + 2] << 8) + chain[at + 3]
+        if at + size > len(chain):
+            raise ValueError(f"certificate {len(certs) + 1} runs past end of chain")
+        certs.append(chain[at:at + size])
+        at += size
+    if not certs:
+        raise ValueError("SPDM certificate chain contains no certificates")
+    return certs
+
+
+def verify_gpu_chain(chain_bytes, anchors=None):
+    """Verifies L1 -> L2 -> L3 -> IK -> ... -> AK (ECDSA P-384). Returns (ak_public_key, certs)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    anchor_ders = anchors if anchors is not None else [NVIDIA_L1_DER, NVIDIA_L2_DER, NVIDIA_L3_DER]
+    card_ders = parse_spdm_cert_chain(chain_bytes)
+    full_ders = list(anchor_ders) + card_ders
+    certs = [x509.load_der_x509_certificate(der) for der in full_ders]
+
+    # Verify root self-signature, CA basic constraints, issuer/subject chaining, and ECDSA P-384 signatures.
+    prev_pub = certs[0].public_key()
+    for i, cert in enumerate(certs):
+        pub = cert.public_key()
+        if not isinstance(pub, ec.EllipticCurvePublicKey) or not isinstance(pub.curve, ec.SECP384R1):
+            raise ValueError(f"certificate {i} does not carry a P-384 key")
+        if i == 0:
+            if cert.issuer != cert.subject:
+                raise ValueError("root certificate is not self-issued")
+        else:
+            if cert.issuer != certs[i - 1].subject:
+                raise ValueError(f"certificate {i} issuer does not match certificate {i - 1} subject")
+        if i < len(certs) - 1:
+            try:
+                bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+            except x509.ExtensionNotFound:
+                raise ValueError(f"CA certificate {i} missing BasicConstraints extension")
+            if not bc.ca:
+                raise ValueError(f"intermediate certificate {i} does not have BasicConstraints CA=true")
+        prev_pub.verify(cert.signature, cert.tbs_certificate_bytes, ec.ECDSA(cert.signature_hash_algorithm))
+        prev_pub = pub
+    return prev_pub, card_ders
+
+
+def verify_gpu_measurements(ak_pub, signed_bytes, signature_bytes):
+    """Verifies raw 96-byte P-384 ECDSA (r || s) over SHA-384(signed_bytes) and parses DMTF blocks."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+
+    if len(signature_bytes) != 96:
+        raise ValueError(f"GPU measurement signature is {len(signature_bytes)} bytes, expected 96")
+    r = int.from_bytes(signature_bytes[:48], "big")
+    s = int.from_bytes(signature_bytes[48:], "big")
+    der_sig = encode_dss_signature(r, s)
+    ak_pub.verify(der_sig, signed_bytes, ec.ECDSA(hashes.SHA384()))
+
+    # Parse SPDM GET_MEASUREMENTS (37 B) + MEASUREMENTS header (8 B) + DMTF record + nonce (32 B) + opaque.
+    if len(signed_bytes) < 37 + 8:
+        raise ValueError("gpu-signed transcript too short")
+    if signed_bytes[0:4] != bytes([0x11, 0xe0, 0x01, 0xff]):
+        raise ValueError("gpu-signed does not begin with SPDM 1.1 GET_MEASUREMENTS")
+    ans = signed_bytes[37:]
+    if ans[0] != 0x11 or ans[1] != 0x60:
+        raise ValueError("gpu-signed answer is not SPDM 1.1 MEASUREMENTS")
+    num_blocks = ans[4]
+    rec_len = ans[5] | (ans[6] << 8) | (ans[7] << 16)
+    if 8 + rec_len + 32 + 2 > len(ans):
+        raise ValueError("measurement record or nonce/opaque header runs past end of answer")
+    opaque_len = struct.unpack_from("<H", ans, 8 + rec_len + 32)[0]
+    if 8 + rec_len + 32 + 2 + opaque_len != len(ans):
+        raise ValueError(f"SPDM MEASUREMENTS length mismatch: header implies {8 + rec_len + 32 + 2 + opaque_len}, got {len(ans)}")
+    record = ans[8:8 + rec_len]
+    blocks = {}
+    at = 0
+    for b in range(num_blocks):
+        if at + 4 > len(record):
+            raise ValueError(f"measurement record truncated before block {b + 1} of {num_blocks}")
+        idx = record[at]
+        spec = record[at + 1]
+        if spec != 0x01:
+            raise ValueError(f"block {idx} has measurement specification {spec:#x}, expected 0x01 (DMTF)")
+        size = struct.unpack_from("<H", record, at + 2)[0]
+        if size < 3 or at + 4 + size > len(record):
+            raise ValueError(f"malformed measurement block {idx} at offset {at}")
+        val_type = record[at + 4]
+        val_size = struct.unpack_from("<H", record, at + 5)[0]
+        if val_size != size - 3:
+            raise ValueError(f"block {idx} DMTF value size {val_size} != block size - 3 ({size - 3})")
+        if idx in blocks:
+            raise ValueError(f"duplicate measurement block index {idx}")
+        val = record[at + 7:at + 4 + size]
+        blocks[idx] = (val_type, val)
+        at += 4 + size
+    if at != len(record):
+        raise ValueError(f"trailing bytes in measurement record ({len(record) - at} bytes)")
+    if len(blocks) != num_blocks:
+        raise ValueError(f"parsed {len(blocks)} blocks, header declared {num_blocks}")
+    return num_blocks, blocks
+
+
+def load_gpu_rim(path):
+    """Loads expected GPU measurements from JSON ({'1': 'hex', ...}) or 'idx: hex' text lines."""
+    with open(path) as f:
+        raw = f.read().strip()
+    if raw.startswith("{"):
+        parsed = json.loads(raw)
+        return {int(k): bytes.fromhex(v.strip()) for k, v in parsed.items()}
+    out = {}
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        k, _, v = line.partition(":")
+        out[int(k.strip())] = bytes.fromhex(v.strip())
+    return out
+
+
+def check_gpu_evidence(say, mode, want_chain_hash, want_meas_hash, lines, require_cc, rim_path):
+    if mode not in (0, 1):
+        say(False, f"statement mode byte is 0 or 1 (got {mode})")
+        return
+    if require_cc:
+        say(mode == 1, "the card ran in confidential mode (mode = 1)")
+    elif mode == 0:
+        if rim_path:
+            say(False, f"cannot check --gpu-rim {rim_path} in ordinary mode (mode = 0)")
+            return
+        print("  note: card ran in ordinary mode (mode = 0); the card vouches for nothing")
+        return
+
+    if mode != 1:
+        return
+
+    gpu_chain = field(lines, "gpu-chain")
+    gpu_signed = field(lines, "gpu-signed")
+    gpu_sig = field(lines, "gpu-signature")
+    if gpu_chain is None or gpu_signed is None or gpu_sig is None:
+        say(False, "GPU attestation evidence (gpu-chain, gpu-signed, gpu-signature) present")
+        return
+
+    say(hashlib.sha256(gpu_chain).digest() == want_chain_hash,
+        "gpu-chain SHA-256 matches the statement")
+    say(hashlib.sha256(gpu_signed + gpu_sig).digest() == want_meas_hash,
+        "gpu-signed || gpu-signature SHA-256 matches the statement")
+
+    ak_pub = None
+    try:
+        ak_pub, card_ders = verify_gpu_chain(gpu_chain)
+        say(True, f"GPU certificate chain ({len(card_ders)} card certs) verifies up to NVIDIA Device Identity CA root")
+    except Exception as exc:
+        say(False, f"GPU certificate chain verifies up to NVIDIA root ({exc})")
+
+    if ak_pub is not None:
+        try:
+            num_blocks, blocks = verify_gpu_measurements(ak_pub, gpu_signed, gpu_sig)
+            nonzero = sum(1 for _, v in blocks.values() if any(b != 0 for b in v))
+            say(True, f"GPU measurement signature verifies ({num_blocks} blocks, {nonzero} non-zero, SHA-384 {hashlib.sha384(gpu_signed).hexdigest()[:16]}...)")
+            if rim_path:
+                expected = load_gpu_rim(rim_path)
+                mismatches = []
+                for idx, want_val in sorted(expected.items()):
+                    got = blocks.get(idx)
+                    if got is None or got[1] != want_val:
+                        mismatches.append(idx)
+                say(not mismatches, f"GPU measurements match reference RIM {rim_path}" + (f" (mismatches: {mismatches})" if mismatches else ""))
+        except Exception as exc:
+            say(False, f"GPU measurement signature verifies ({exc})")
+
+
+def check_quote_and_measurements(say, report, quote, want, a):
+    if quote is not None and a.quote_out:
+        with open(a.quote_out, "wb") as f:
+            f.write(quote)
+    if a.verifier:
+        if quote is None or not a.quote_out:
+            say(False, "a quote to verify (the answer has none, or no --quote-out to keep it in)")
+        else:
+            ran = subprocess.run(["node", a.verifier, a.quote_out, want.hex()], capture_output=True, text=True)
+            for line in ran.stdout.splitlines():
+                if "holds" in line or "FAILS" in line or "stand" in line:
+                    print("    " + line.strip())
+            say(ran.returncode == 0, "the quote verifies up to Intel's root, for a trust domain not in debug mode")
+    elif quote is not None:
+        print("  the quote's signatures were NOT checked here (no --verifier)")
+    else:
+        print("  there is no quote: a report can be checked only on the machine that made it, and was not")
+
+    _, registers = measurements(report, quote)
+    for name in ("MRTD", "RTMR0", "RTMR1", "RTMR2", "RTMR3"):
+        print(f"  {name}  {registers[name].hex()}")
+    if a.firmware:
+        with open(a.firmware, "rb") as f:
+            print(f"  the firmware file's SHA-256: {hashlib.sha256(f.read()).hexdigest()} (MRTD is not worked out from it)")
+    if a.image:
+        with open(a.image, "rb") as f:
+            app = authenticode_sha384(f.read())
+        print(f"  the application as firmware measures it: {app.hex()}")
+        register = bytes(48)
+        for digest in (hashlib.sha384(b"Calling EFI Application from Boot Option").digest(),
+                       hashlib.sha384(bytes(4)).digest(), app):
+            register = extend(register, digest)
+        say(register == registers["RTMR1"], "RTMR1 is what starting this application gives")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--key", action="store_true", help="check a UNIMLKEY1 attested sealing key response")
+    p.add_argument("positional", nargs="+", help="CHALLENGE-HEX [MAX-NEW QUESTION] ANSWER-FILE")
+    p.add_argument("--weights")
+    p.add_argument("--tokens")
+    p.add_argument("--firmware-gsp", help="GSP firmware ELF (.bin/.bin.zst) or raw .fwimage")
+    p.add_argument("--image", help="guest BOOTX64.EFI for RTMR1 verification")
+    p.add_argument("--firmware", help="host TDVF/OVMF firmware file")
+    p.add_argument("--quote-out")
+    p.add_argument("--verifier")
+    p.add_argument("--reply-key", help="32-byte X25519 reply private key in hex for sealed-answer")
+    p.add_argument("--require-cc", action="store_true", help="fail unless card ran in confidential mode (mode = 1)")
+    p.add_argument("--gpu-rim", help="expected GPU measurement values (JSON or 'index: hex' file)")
+    a = p.parse_args()
+
+    if a.key:
+        if len(a.positional) != 2:
+            sys.exit("check-answer: --key expects CHALLENGE-HEX ANSWER-FILE")
+        challenge_hex, answer_path = a.positional
+        max_new, question = None, None
+    else:
+        if len(a.positional) != 4:
+            sys.exit("check-answer: expects CHALLENGE-HEX MAX-NEW QUESTION ANSWER-FILE")
+        challenge_hex, new_s, question, answer_path = a.positional
+        max_new = int(new_s)
+
+    challenge = bytes.fromhex(challenge_hex)
+    if len(challenge) != 32:
+        sys.exit("check-answer: the challenge is 32 bytes")
+
+    good = True
+
+    def say(ok, what):
+        nonlocal good
+        good = good and ok
+        print(f"  {'holds' if ok else 'FAILS'}  {what}")
+
+    with open(answer_path, errors="replace") as f:
+        lines = f.read().splitlines()
+
+    report, quote = field(lines, "report"), field(lines, "quote")
+    if report is None and quote is None:
+        sys.exit("check-answer: neither report nor quote in the answer")
+
+    if a.key:
+        key_stmt_bytes = field(lines, "key-statement")
+        if key_stmt_bytes is None:
+            sys.exit("check-answer: no key-statement in the answer")
+        want = hashlib.sha256(TAG_KEY1 + challenge).digest() + hashlib.sha256(key_stmt_bytes).digest()
+        for name, r, q in (("report", report, None), ("quote", None, quote)):
+            if r is None and q is None:
+                continue
+            data, _ = measurements(r, q)
+            say(data == want, f"the {name} carries the hashes of this challenge and this key statement")
+        ks = read_key_statement(key_stmt_bytes)
+        print(f"  seal-pub {ks['seal_pub'].hex()}")
+        print(f"  mode     {ks['mode']}")
+        print(f"  weights  {ks['weights'].hex()}")
+        print(f"  tokens   {ks['tokens'].hex()}")
+        print(f"  gsp-fw   {ks['firmware'].hex()}")
+        for label, path, value, hasher in (
+            ("weights", a.weights, ks["weights"], sha256_file),
+            ("tokenizer", a.tokens, ks["tokens"], sha256_file),
+            ("GSP firmware", a.firmware_gsp, ks["firmware"], extract_fwimage_sha256),
+        ):
+            if path:
+                say(hasher(path) == value, f"the {label} hash is that of {path}")
+        check_gpu_evidence(say, ks["mode"], ks["gpu_chain_hash"], ks["gpu_meas_hash"], lines, a.require_cc, a.gpu_rim)
+        check_quote_and_measurements(say, report, quote, want, a)
+        print("every check asked for holds" if good else "NOT every check holds")
+        sys.exit(0 if good else 1)
+
+    statement = field(lines, "statement")
+    sealed_answer = field(lines, "sealed-answer")
+    if statement is not None and sealed_answer is not None:
+        sys.exit("check-answer: answer contains both statement and sealed-answer")
+    if a.reply_key and sealed_answer is None:
+        sys.exit("check-answer: --reply-key given, but answer has no sealed-answer")
+    if sealed_answer is not None:
+        if not a.reply_key:
+            sys.exit("check-answer: answer is sealed; pass --reply-key HEX to open it")
+        reply_sk = bytes.fromhex(a.reply_key)
+        if len(sealed_answer) < 32 + 16:
+            sys.exit("check-answer: sealed-answer too short")
+        try:
+            plain = hpke_open(reply_sk, sealed_answer[:32], INFO_ANSWER, challenge, sealed_answer[32:])
+            pace, statement = read_reply_plain(plain)
+            say(True, "sealed answer opens under the reply key for this challenge")
+            if pace:
+                print(f"  pace     {pace.decode('utf-8', 'replace')}")
+        except Exception as exc:
+            say(False, f"sealed answer opens under the reply key ({exc})")
+            print("NOT every check holds")
+            sys.exit(1)
+
+    if statement is None:
+        sys.exit("check-answer: no statement or sealed-answer in the answer")
+
+    asked = challenge + struct.pack("<I", max_new) + question.encode("utf-8")
+    want = hashlib.sha256(asked).digest() + hashlib.sha256(statement).digest()
+    for name, r, q in (("report", report, None), ("quote", None, quote)):
+        if r is None and q is None:
+            continue
+        data, _ = measurements(r, q)
+        say(data == want, f"the {name} carries the hashes of this question and this statement")
+
+    st = read_statement(statement)
+    print(f"  the statement (v{st['version']}, mode {st['mode']}): {len(st['went'])} tokens in, {len(st['came'])} out")
+    print(f"  weights  {st['weights'].hex()}")
+    print(f"  tokens   {st['tokens'].hex()}")
+    if st["version"] >= 2:
+        say(st["challenge"] == challenge, "the statement carries this challenge")
+        print(f"  gsp-fw   {st['firmware'].hex()}")
+    else:
+        if a.require_cc:
+            say(False, "confidential mode requires a UNIMLANS2 statement")
+        if a.gpu_rim:
+            say(False, f"cannot check --gpu-rim {a.gpu_rim} on a UNIMLANS1 statement")
+
+    for label, path, value, hasher in (
+        ("weights", a.weights, st["weights"], sha256_file),
+        ("tokenizer", a.tokens, st["tokens"], sha256_file),
+        ("GSP firmware", a.firmware_gsp, st["firmware"], extract_fwimage_sha256),
+    ):
+        if path:
+            if value is None:
+                say(False, f"statement has no {label} hash to compare with {path}")
+            else:
+                say(hasher(path) == value, f"the {label} hash is that of {path}")
+
+    if st["version"] >= 2:
+        check_gpu_evidence(say, st["mode"], st["gpu_chain_hash"], st["gpu_meas_hash"], lines, a.require_cc, a.gpu_rim)
+
+    print("  the answer: " + st["text"].decode("utf-8", "replace").replace("\n", "\n              "))
+    check_quote_and_measurements(say, report, quote, want, a)
+    print("every check asked for holds" if good else "NOT every check holds")
+    sys.exit(0 if good else 1)
+
+
+if __name__ == "__main__":
+    main()

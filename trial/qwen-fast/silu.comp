@@ -1,0 +1,31 @@
+#version 450
+// The middle of the MLP: h[r] = silu(gate[r]) * up[r], where silu(v) = v / (1 + exp(-v)).
+// gate_proj and up_proj lie back to back in the weights file, so one matvec_n launch does both:
+// its rows 0 .. p[0] - 1 are gate and the next p[0] are up. This shader adds up the 16 partial
+// sums of each, multiplies both by the one number the RMSNorm divides by (from the 32 sums of
+// squares the matvec_n launch left in SS, as sum_norm does), and combines them.
+// One thread for each value: launch (MLP width) / 64 groups of 64.
+#ifdef NARROW
+#define F4 float
+#define LDF(a, i) vec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#else
+#define F4 vec4
+#define LDF(a, i) a[i]
+#endif
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };     // p[0]: the MLP's width, p[3]: 1 / hidden size, as the bits of a float
+layout(set = 0, binding = 1) readonly buffer SS { float ss[]; };  // in: 32 sums of squares
+layout(set = 0, binding = 2) readonly buffer PART { F4 part[]; }; // in: 16 values for each row
+layout(set = 0, binding = 3) writeonly buffer H { float h[]; };   // out
+void main() {
+  uint r = gl_GlobalInvocationID.x;
+  vec4 e = vec4(0.0);
+  for (uint c = 0u; c < 32u; c += 4u) e += vec4(ss[c], ss[c + 1u], ss[c + 2u], ss[c + 3u]);
+  float scale = inversesqrt(((e.x + e.y) + (e.z + e.w)) * uintBitsToFloat(p[3]) + 1e-6);
+  uint u = r + p[0];
+  vec4 a = (LDF(part, 4u * r) + LDF(part, 4u * r + 1u)) + (LDF(part, 4u * r + 2u) + LDF(part, 4u * r + 3u));
+  vec4 b = (LDF(part, 4u * u) + LDF(part, 4u * u + 1u)) + (LDF(part, 4u * u + 2u) + LDF(part, 4u * u + 3u));
+  float gate = ((a.x + a.y) + (a.z + a.w)) * scale;
+  float up = ((b.x + b.y) + (b.z + b.w)) * scale;
+  h[r] = gate / (1.0 + exp(-gate)) * up;
+}

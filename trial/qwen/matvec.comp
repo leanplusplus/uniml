@@ -1,0 +1,33 @@
+#version 450
+// A matrix times a vector, as far as 32 partial sums for each row. The matrix is bf16 in the
+// weights file, row after row. Thirty-two threads share a row: thread s of row r takes every
+// 32nd word of the row starting at word s (a word is two weights), and writes its sum to
+// part[s * rows + r]. sum_parts or silu_mul adds the 32 up in the next launch.
+//
+// Why split a row: one thread going along a whole row takes as long as the row is wide, and the
+// card sits idle meanwhile. Why every 32nd word: the 32 threads that the card runs in step then
+// read 32 words side by side, which costs it one fetch. Why two words a turn: a fetch takes long,
+// and the card can wait for several at once.
+//
+// Thread t is row t / 32, part t % 32. Launch rows / 8 groups of 256. The words in a row must be
+// a multiple of 64.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };         // the flat weights file
+layout(set = 0, binding = 1) readonly buffer P { uint p[]; };         // p[0]: word offset of the matrix, p[1]: words in a row (columns / 2), p[2]: rows
+layout(set = 0, binding = 2) readonly buffer X { float x[]; };        // in, one value for each column
+layout(set = 0, binding = 3) writeonly buffer PART { float part[]; }; // out, 32 values for each row
+void main() {
+  uint t = gl_GlobalInvocationID.x;
+  uint r = t >> 5, s = t & 31u;
+  uint words = p[1];
+  uint b = p[0] + r * words;      // the row's first word
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  for (uint j = s; j < words; j += 64u) {
+    uint u0 = w[b + j], u1 = w[b + j + 32u];
+    a0 += uintBitsToFloat(u0 << 16) * x[2u * j];
+    a1 += uintBitsToFloat(u0 & 0xffff0000u) * x[2u * j + 1u];
+    a2 += uintBitsToFloat(u1 << 16) * x[2u * j + 64u];
+    a3 += uintBitsToFloat(u1 & 0xffff0000u) * x[2u * j + 65u];
+  }
+  part[s * p[2] + r] = (a0 + a1) + (a2 + a3);
+}

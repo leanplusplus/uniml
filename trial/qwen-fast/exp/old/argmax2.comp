@@ -1,0 +1,21 @@
+#version 450
+// Second half of picking the largest logit. One thread goes through what argmax1 wrote and writes
+// the index of the largest logit of all: the next token. Launch 1 group of 64. Threads 1..63 do
+// nothing. Of equal values the lowest index wins.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };     // p[0]: how many entries (594)
+layout(set = 0, binding = 1) readonly buffer BV { float bv[]; };  // in, the largest of each 256 logits
+layout(set = 0, binding = 2) readonly buffer BI { uint bi[]; };   // in, its index
+layout(set = 0, binding = 3) writeonly buffer T { uint tok[]; };  // tok[0]: out, the token id
+void main() {
+  if (gl_GlobalInvocationID.x == 0u) {
+    uint n = p[0];
+    float best = bv[0];
+    uint at = bi[0];
+    for (uint k = 1u; k < n; k++) {
+      float v = bv[k];
+      if (v > best) { best = v; at = bi[k]; }
+    }
+    tok[0] = at;
+  }
+}

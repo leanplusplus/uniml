@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Writes Uniml/Gpu/SpdmConstants.lean: the constants of the card's key exchange that NVIDIA's
+published driver carries, taken out of its source.
+
+    scripts/cc-constants SOURCE-TREE > Uniml/Gpu/SpdmConstants.lean
+
+SOURCE-TREE is a checkout of NVIDIA's open-gpu-kernel-modules at release 570.144. What is taken
+(trial/cc/README.md, 3.4 and 3.6):
+
+  - the three certificates the driver has built in, from NVIDIA's root down to the one that signs
+    a card's own certificates;
+  - the certificate the driver shows the card as its own, and the RSA key that goes with it. The
+    private half of that key is in the published source, so it is no secret and proves nothing
+    about who holds it: the card asks for a signature with it, and this is how one is made.
+"""
+import os
+import re
+import sys
+
+
+def array(text, name):
+    at = text.index(name)
+    body = text[text.index("{", at) + 1:text.index("};", at)]
+    return bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", body))
+
+
+def lean(name, about, data):
+    lines = [f"/-- {about} {len(data)} bytes. -/", f"def {name} : ByteArray := unhex <| String.join ["]
+    text = data.hex()
+    rows = [text[i:i + 96] for i in range(0, len(text), 96)]
+    lines += [f'  "{row}"' + ("," if i + 1 < len(rows) else "]") for i, row in enumerate(rows)]
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    tree = sys.argv[1]
+    with open(os.path.join(tree, "src/nvidia/arch/nvalloc/common/inc/spdm/rmspdmrsakeys.h")) as f:
+        keys = f.read()
+    # The file has the key twice, in two byte orders; the first is most significant byte first.
+    keys = keys[:keys.index("#else")]
+    with open(os.path.join(tree, "src/nvidia/src/kernel/gpu/spdm/arch/hopper/spdm_certs_gh100.c")) as f:
+        certs = f.read()
+    out = '''/-! Constants of the card's key exchange, as NVIDIA's published driver carries them. Written by
+`scripts/cc-constants` from NVIDIA's open-gpu-kernel-modules at release 570.144
+(`src/nvidia/arch/nvalloc/common/inc/spdm/rmspdmrsakeys.h` and
+`src/nvidia/src/kernel/gpu/spdm/arch/hopper/spdm_certs_gh100.c`); not written by hand.
+
+Those files are Copyright (c) NVIDIA CORPORATION & AFFILIATES and under the MIT licence: "Permission
+is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without
+limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions: The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE."
+
+The private half of the RSA key is here because it is in that source for anyone to read. It is no
+secret. The card asks whoever starts it for a signature made with it, which shows only that they
+have read the source. -/
+
+namespace Uniml.Gpu.SpdmConstants
+
+private def unhex (s : String) : ByteArray := Id.run do
+  let digit (c : Char) : UInt8 := (if c.isDigit then c.toNat - 48 else c.toNat - 87).toUInt8
+  let cs := s.toList.toArray
+  let mut out := ByteArray.emptyWithCapacity (cs.size / 2)
+  for i in [0:cs.size / 2] do
+    out := out.push (digit cs[2 * i]! * 16 + digit cs[2 * i + 1]!)
+  return out
+
+'''
+    out += lean("modulus", "The modulus of the published RSA key, most significant byte first.",
+                array(keys, "g_rsa3k_modulus_mutual_authentication_prod")) + "\n"
+    out += lean("privateExponent", "Its private exponent, as published.",
+                array(keys, "g_rsa3k_private_exponent_mutual_authentication_prod")) + "\n"
+    out += lean("ourCertificate", "The certificate the driver shows the card as its own, in DER.",
+                array(certs, "SPDM_REQ_ENCAP_CERTIFICATE_DER")) + "\n"
+    out += lean("root", "NVIDIA's root for device identity, self-signed, in DER.",
+                array(certs, "SPDM_L1_CERTIFICATE_DER")) + "\n"
+    out += lean("second", "The certificate under the root, for this family of cards, in DER.",
+                array(certs, "SPDM_L2_CERTIFICATE_DER")) + "\n"
+    out += lean("third", "The certificate under that, which signs a card's own certificates, in DER.",
+                array(certs, "SPDM_L3_CERTIFICATE_DER")) + "\n"
+    out += "end Uniml.Gpu.SpdmConstants\n"
+    sys.stdout.write(out)
+
+
+if __name__ == "__main__":
+    main()

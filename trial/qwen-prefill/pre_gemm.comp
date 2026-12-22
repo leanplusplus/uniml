@@ -1,0 +1,233 @@
+#version 450
+// Register-tiled BF16-weight x FP32-activation batched GEMM for prefill (1 <= n <= 64).
+// Zero shared memory, zero local memory, zero barrier().
+// Each thread computes 1 output row r across up to TILE_T (default 16) tokens in scalar registers.
+// Group g maps to rb = g / nTiles, tt = g % nTiles, so adjacent groups reuse the same 32 weight rows in L2.
+//
+// Parameters:
+//   p[0]: matrix offset in 32-bit words inside bound layer weights (must be a multiple of 4)
+//   p[1]: output rows (multiple of 32)
+//   p[2]: quads = K / 8 (each uvec4 holds 8 BF16 weights; each token row of XN is 2 * quads vec4s)
+// Launch (rows / 32) * nTiles groups of 32, where nTiles = (n + TILE_T - 1) / TILE_T.
+//
+// Output Y is [n, rows] (row-major by token for coalesced writes and downstream reads).
+#ifndef TILE_T
+#define TILE_T 16
+#endif
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w[]; };       // layer weights base (wLayer l)
+layout(set = 0, binding = 1) readonly buffer P { uint p[]; };        // p[0]: wOff (words), p[1]: rows, p[2]: K / 8
+layout(set = 0, binding = 2) readonly buffer CTRL { uint ctrl[]; };  // ctrl[1]: n
+layout(set = 0, binding = 3) readonly buffer XN { vec4 xn[]; };      // in: [n, K]
+layout(set = 0, binding = 4) writeonly buffer Y { float y[]; };      // out: [n, rows]
+
+float lo(uint u) { return uintBitsToFloat(u << 16); }
+float hi(uint u) { return uintBitsToFloat(u & 0xffff0000u); }
+
+#if TILE_T == 16
+#define ACC_STEP(wf, xq) \
+  { \
+    uint p0_ = (xq); \
+    vec4 v0 = xn[p0_]; vec4 v1 = xn[p0_ + xStride]; vec4 v2 = xn[p0_ + 2u * xStride]; vec4 v3 = xn[p0_ + 3u * xStride]; \
+    a0 = fma(wf.x, v0.x, a0); a1 = fma(wf.x, v1.x, a1); a2 = fma(wf.x, v2.x, a2); a3 = fma(wf.x, v3.x, a3); \
+    a0 = fma(wf.y, v0.y, a0); a1 = fma(wf.y, v1.y, a1); a2 = fma(wf.y, v2.y, a2); a3 = fma(wf.y, v3.y, a3); \
+    a0 = fma(wf.z, v0.z, a0); a1 = fma(wf.z, v1.z, a1); a2 = fma(wf.z, v2.z, a2); a3 = fma(wf.z, v3.z, a3); \
+    a0 = fma(wf.w, v0.w, a0); a1 = fma(wf.w, v1.w, a1); a2 = fma(wf.w, v2.w, a2); a3 = fma(wf.w, v3.w, a3); \
+    p0_ += 4u * xStride; \
+    v0 = xn[p0_]; v1 = xn[p0_ + xStride]; v2 = xn[p0_ + 2u * xStride]; v3 = xn[p0_ + 3u * xStride]; \
+    a4 = fma(wf.x, v0.x, a4); a5 = fma(wf.x, v1.x, a5); a6 = fma(wf.x, v2.x, a6); a7 = fma(wf.x, v3.x, a7); \
+    a4 = fma(wf.y, v0.y, a4); a5 = fma(wf.y, v1.y, a5); a6 = fma(wf.y, v2.y, a6); a7 = fma(wf.y, v3.y, a7); \
+    a4 = fma(wf.z, v0.z, a4); a5 = fma(wf.z, v1.z, a5); a6 = fma(wf.z, v2.z, a6); a7 = fma(wf.z, v3.z, a7); \
+    a4 = fma(wf.w, v0.w, a4); a5 = fma(wf.w, v1.w, a5); a6 = fma(wf.w, v2.w, a6); a7 = fma(wf.w, v3.w, a7); \
+    p0_ += 4u * xStride; \
+    v0 = xn[p0_]; v1 = xn[p0_ + xStride]; v2 = xn[p0_ + 2u * xStride]; v3 = xn[p0_ + 3u * xStride]; \
+    a8  = fma(wf.x, v0.x, a8);  a9  = fma(wf.x, v1.x, a9);  a10 = fma(wf.x, v2.x, a10); a11 = fma(wf.x, v3.x, a11); \
+    a8  = fma(wf.y, v0.y, a8);  a9  = fma(wf.y, v1.y, a9);  a10 = fma(wf.y, v2.y, a10); a11 = fma(wf.y, v3.y, a11); \
+    a8  = fma(wf.z, v0.z, a8);  a9  = fma(wf.z, v1.z, a9);  a10 = fma(wf.z, v2.z, a10); a11 = fma(wf.z, v3.z, a11); \
+    a8  = fma(wf.w, v0.w, a8);  a9  = fma(wf.w, v1.w, a9);  a10 = fma(wf.w, v2.w, a10); a11 = fma(wf.w, v3.w, a11); \
+    p0_ += 4u * xStride; \
+    v0 = xn[p0_]; v1 = xn[p0_ + xStride]; v2 = xn[p0_ + 2u * xStride]; v3 = xn[p0_ + 3u * xStride]; \
+    a12 = fma(wf.x, v0.x, a12); a13 = fma(wf.x, v1.x, a13); a14 = fma(wf.x, v2.x, a14); a15 = fma(wf.x, v3.x, a15); \
+    a12 = fma(wf.y, v0.y, a12); a13 = fma(wf.y, v1.y, a13); a14 = fma(wf.y, v2.y, a14); a15 = fma(wf.y, v3.y, a15); \
+    a12 = fma(wf.z, v0.z, a12); a13 = fma(wf.z, v1.z, a13); a14 = fma(wf.z, v2.z, a14); a15 = fma(wf.z, v3.z, a15); \
+    a12 = fma(wf.w, v0.w, a12); a13 = fma(wf.w, v1.w, a13); a14 = fma(wf.w, v2.w, a14); a15 = fma(wf.w, v3.w, a15); \
+  }
+
+void main() {
+  uint n = ctrl[1];
+  uint nTiles = (n + 15u) >> 4;
+  uint g = gl_WorkGroupID.x;
+  uint rb = g / nTiles;
+  uint tt = g - rb * nTiles;
+  uint rows = p[1];
+  uint r = rb * 32u + gl_LocalInvocationID.x;
+  if (r >= rows) return;
+  uint tBase = tt << 4;
+  uint rem = n - tBase;
+  uint quads = p[2];
+  uint xStride = quads << 1;
+  uint qb = (p[0] >> 2) + r * quads;
+  uint xb = tBase * xStride;
+
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+  float a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0;
+  float a12 = 0.0, a13 = 0.0, a14 = 0.0, a15 = 0.0;
+
+  if (rem >= 16u) {
+    uint q = 0u;
+    for (; q + 1u < quads; q += 2u) {
+      uvec4 u0 = w[qb + q];
+      uvec4 u1 = w[qb + q + 1u];
+      uint xq = xb + (q << 1);
+      vec4 wf = vec4(lo(u0.x), hi(u0.x), lo(u0.y), hi(u0.y));
+      ACC_STEP(wf, xq)
+      wf = vec4(lo(u0.z), hi(u0.z), lo(u0.w), hi(u0.w));
+      ACC_STEP(wf, xq + 1u)
+      wf = vec4(lo(u1.x), hi(u1.x), lo(u1.y), hi(u1.y));
+      ACC_STEP(wf, xq + 2u)
+      wf = vec4(lo(u1.z), hi(u1.z), lo(u1.w), hi(u1.w));
+      ACC_STEP(wf, xq + 3u)
+    }
+    if (q < quads) {
+      uvec4 u0 = w[qb + q];
+      uint xq = xb + (q << 1);
+      vec4 wf = vec4(lo(u0.x), hi(u0.x), lo(u0.y), hi(u0.y));
+      ACC_STEP(wf, xq)
+      wf = vec4(lo(u0.z), hi(u0.z), lo(u0.w), hi(u0.w));
+      ACC_STEP(wf, xq + 1u)
+    }
+    uint yb = tBase * rows + r;
+    y[yb +  0u * rows] = a0;  y[yb +  1u * rows] = a1;  y[yb +  2u * rows] = a2;  y[yb +  3u * rows] = a3;
+    y[yb +  4u * rows] = a4;  y[yb +  5u * rows] = a5;  y[yb +  6u * rows] = a6;  y[yb +  7u * rows] = a7;
+    y[yb +  8u * rows] = a8;  y[yb +  9u * rows] = a9;  y[yb + 10u * rows] = a10; y[yb + 11u * rows] = a11;
+    y[yb + 12u * rows] = a12; y[yb + 13u * rows] = a13; y[yb + 14u * rows] = a14; y[yb + 15u * rows] = a15;
+  } else {
+    for (uint q = 0u; q < quads; q++) {
+      uvec4 u = w[qb + q];
+      uint xq = xb + (q << 1);
+      vec4 wf0 = vec4(lo(u.x), hi(u.x), lo(u.y), hi(u.y));
+      vec4 wf1 = vec4(lo(u.z), hi(u.z), lo(u.w), hi(u.w));
+      vec4 v0, v1;
+      #define TAIL_ONE(k, acc) \
+        if (uint(k) < rem) { \
+          uint xp = xq + uint(k) * xStride; \
+          v0 = xn[xp]; v1 = xn[xp + 1u]; \
+          acc = fma(wf0.x, v0.x, acc); acc = fma(wf0.y, v0.y, acc); acc = fma(wf0.z, v0.z, acc); acc = fma(wf0.w, v0.w, acc); \
+          acc = fma(wf1.x, v1.x, acc); acc = fma(wf1.y, v1.y, acc); acc = fma(wf1.z, v1.z, acc); acc = fma(wf1.w, v1.w, acc); \
+        }
+      TAIL_ONE(0, a0)   TAIL_ONE(1, a1)   TAIL_ONE(2, a2)   TAIL_ONE(3, a3)
+      TAIL_ONE(4, a4)   TAIL_ONE(5, a5)   TAIL_ONE(6, a6)   TAIL_ONE(7, a7)
+      TAIL_ONE(8, a8)   TAIL_ONE(9, a9)   TAIL_ONE(10, a10) TAIL_ONE(11, a11)
+      TAIL_ONE(12, a12) TAIL_ONE(13, a13) TAIL_ONE(14, a14)
+    }
+    uint yb = tBase * rows + r;
+    if ( 0u < rem) y[yb +  0u * rows] = a0;
+    if ( 1u < rem) y[yb +  1u * rows] = a1;
+    if ( 2u < rem) y[yb +  2u * rows] = a2;
+    if ( 3u < rem) y[yb +  3u * rows] = a3;
+    if ( 4u < rem) y[yb +  4u * rows] = a4;
+    if ( 5u < rem) y[yb +  5u * rows] = a5;
+    if ( 6u < rem) y[yb +  6u * rows] = a6;
+    if ( 7u < rem) y[yb +  7u * rows] = a7;
+    if ( 8u < rem) y[yb +  8u * rows] = a8;
+    if ( 9u < rem) y[yb +  9u * rows] = a9;
+    if (10u < rem) y[yb + 10u * rows] = a10;
+    if (11u < rem) y[yb + 11u * rows] = a11;
+    if (12u < rem) y[yb + 12u * rows] = a12;
+    if (13u < rem) y[yb + 13u * rows] = a13;
+    if (14u < rem) y[yb + 14u * rows] = a14;
+  }
+}
+#elif TILE_T == 8
+#define ACC_STEP(wf, xq) \
+  { \
+    uint p0_ = (xq); \
+    vec4 v0 = xn[p0_]; vec4 v1 = xn[p0_ + xStride]; vec4 v2 = xn[p0_ + 2u * xStride]; vec4 v3 = xn[p0_ + 3u * xStride]; \
+    a0 = fma(wf.x, v0.x, a0); a1 = fma(wf.x, v1.x, a1); a2 = fma(wf.x, v2.x, a2); a3 = fma(wf.x, v3.x, a3); \
+    a0 = fma(wf.y, v0.y, a0); a1 = fma(wf.y, v1.y, a1); a2 = fma(wf.y, v2.y, a2); a3 = fma(wf.y, v3.y, a3); \
+    a0 = fma(wf.z, v0.z, a0); a1 = fma(wf.z, v1.z, a1); a2 = fma(wf.z, v2.z, a2); a3 = fma(wf.z, v3.z, a3); \
+    a0 = fma(wf.w, v0.w, a0); a1 = fma(wf.w, v1.w, a1); a2 = fma(wf.w, v2.w, a2); a3 = fma(wf.w, v3.w, a3); \
+    p0_ += 4u * xStride; \
+    v0 = xn[p0_]; v1 = xn[p0_ + xStride]; v2 = xn[p0_ + 2u * xStride]; v3 = xn[p0_ + 3u * xStride]; \
+    a4 = fma(wf.x, v0.x, a4); a5 = fma(wf.x, v1.x, a5); a6 = fma(wf.x, v2.x, a6); a7 = fma(wf.x, v3.x, a7); \
+    a4 = fma(wf.y, v0.y, a4); a5 = fma(wf.y, v1.y, a5); a6 = fma(wf.y, v2.y, a6); a7 = fma(wf.y, v3.y, a7); \
+    a4 = fma(wf.z, v0.z, a4); a5 = fma(wf.z, v1.z, a5); a6 = fma(wf.z, v2.z, a6); a7 = fma(wf.z, v3.z, a7); \
+    a4 = fma(wf.w, v0.w, a4); a5 = fma(wf.w, v1.w, a5); a6 = fma(wf.w, v2.w, a6); a7 = fma(wf.w, v3.w, a7); \
+  }
+
+void main() {
+  uint n = ctrl[1];
+  uint nTiles = (n + 7u) >> 3;
+  uint g = gl_WorkGroupID.x;
+  uint rb = g / nTiles;
+  uint tt = g - rb * nTiles;
+  uint rows = p[1];
+  uint r = rb * 32u + gl_LocalInvocationID.x;
+  if (r >= rows) return;
+  uint tBase = tt << 3;
+  uint rem = n - tBase;
+  uint quads = p[2];
+  uint xStride = quads << 1;
+  uint qb = (p[0] >> 2) + r * quads;
+  uint xb = tBase * xStride;
+
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+  if (rem >= 8u) {
+    uint q = 0u;
+    for (; q + 1u < quads; q += 2u) {
+      uvec4 u0 = w[qb + q];
+      uvec4 u1 = w[qb + q + 1u];
+      uint xq = xb + (q << 1);
+      vec4 wf = vec4(lo(u0.x), hi(u0.x), lo(u0.y), hi(u0.y));
+      ACC_STEP(wf, xq)
+      wf = vec4(lo(u0.z), hi(u0.z), lo(u0.w), hi(u0.w));
+      ACC_STEP(wf, xq + 1u)
+      wf = vec4(lo(u1.x), hi(u1.x), lo(u1.y), hi(u1.y));
+      ACC_STEP(wf, xq + 2u)
+      wf = vec4(lo(u1.z), hi(u1.z), lo(u1.w), hi(u1.w));
+      ACC_STEP(wf, xq + 3u)
+    }
+    if (q < quads) {
+      uvec4 u0 = w[qb + q];
+      uint xq = xb + (q << 1);
+      vec4 wf = vec4(lo(u0.x), hi(u0.x), lo(u0.y), hi(u0.y));
+      ACC_STEP(wf, xq)
+      wf = vec4(lo(u0.z), hi(u0.z), lo(u0.w), hi(u0.w));
+      ACC_STEP(wf, xq + 1u)
+    }
+    uint yb = tBase * rows + r;
+    y[yb + 0u * rows] = a0; y[yb + 1u * rows] = a1; y[yb + 2u * rows] = a2; y[yb + 3u * rows] = a3;
+    y[yb + 4u * rows] = a4; y[yb + 5u * rows] = a5; y[yb + 6u * rows] = a6; y[yb + 7u * rows] = a7;
+  } else {
+    for (uint q = 0u; q < quads; q++) {
+      uvec4 u = w[qb + q];
+      uint xq = xb + (q << 1);
+      vec4 wf0 = vec4(lo(u.x), hi(u.x), lo(u.y), hi(u.y));
+      vec4 wf1 = vec4(lo(u.z), hi(u.z), lo(u.w), hi(u.w));
+      vec4 v0, v1;
+      #define TAIL_ONE(k, acc) \
+        if (uint(k) < rem) { \
+          uint xp = xq + uint(k) * xStride; \
+          v0 = xn[xp]; v1 = xn[xp + 1u]; \
+          acc = fma(wf0.x, v0.x, acc); acc = fma(wf0.y, v0.y, acc); acc = fma(wf0.z, v0.z, acc); acc = fma(wf0.w, v0.w, acc); \
+          acc = fma(wf1.x, v1.x, acc); acc = fma(wf1.y, v1.y, acc); acc = fma(wf1.z, v1.z, acc); acc = fma(wf1.w, v1.w, acc); \
+        }
+      TAIL_ONE(0, a0) TAIL_ONE(1, a1) TAIL_ONE(2, a2) TAIL_ONE(3, a3)
+      TAIL_ONE(4, a4) TAIL_ONE(5, a5) TAIL_ONE(6, a6)
+    }
+    uint yb = tBase * rows + r;
+    if (0u < rem) y[yb + 0u * rows] = a0;
+    if (1u < rem) y[yb + 1u * rows] = a1;
+    if (2u < rem) y[yb + 2u * rows] = a2;
+    if (3u < rem) y[yb + 3u * rows] = a3;
+    if (4u < rem) y[yb + 4u * rows] = a4;
+    if (5u < rem) y[yb + 5u * rows] = a5;
+    if (6u < rem) y[yb + 6u * rows] = a6;
+  }
+}
+#else
+#error "TILE_T must be 8 or 16"
+#endif

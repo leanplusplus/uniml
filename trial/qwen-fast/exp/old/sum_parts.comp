@@ -1,0 +1,22 @@
+#version 450
+// Finishes a matvec: y[r] = part[r] + part[rows + r] + ... + part[31 * rows + r].
+// If p[1] is not zero the sum is added to what y[r] holds, which is the residual add.
+// One thread for each row: launch rows / 64 groups of 64.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };         // p[0]: rows, p[1]: 0 to write the sum, 1 to add it
+layout(set = 0, binding = 1) readonly buffer PART { float part[]; };  // in, 32 values for each row
+layout(set = 0, binding = 2) buffer Y { float y[]; };                 // out (or in and out), one value for each row
+void main() {
+  uint r = gl_GlobalInvocationID.x;
+  uint rows = p[0];
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  for (uint s = 0u; s < 32u; s += 4u) {
+    a0 += part[s * rows + r];
+    a1 += part[(s + 1u) * rows + r];
+    a2 += part[(s + 2u) * rows + r];
+    a3 += part[(s + 3u) * rows + r];
+  }
+  float sum = (a0 + a1) + (a2 + a3);
+  if (p[1] != 0u) sum += y[r];
+  y[r] = sum;
+}

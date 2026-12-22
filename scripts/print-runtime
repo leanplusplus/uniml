@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Prints the parts of the runtime that are programs in Mini/ as C, into a directory.
+#
+#   scripts/print-runtime <directory>
+#
+# The allocator, the freeing of objects, big numbers in memory and arrays are written in a small language in
+# Lean (Mini/). Their C is printed whenever the runtime is built and is not kept in the repository, so
+# there is one text to read and change. Needs `lake build mini-print`, in this project or in the one that
+# has it as a dependency.
+set -euo pipefail
+to="${1:?usage: scripts/print-runtime <directory>}"
+os="$(cd "$(dirname "$0")/.." && pwd)"
+printer=.lake/build/bin/mini-print
+[ -x "$printer" ] || printer="$os/.lake/build/bin/mini-print"
+[ -x "$printer" ] || { echo "print-runtime: no mini-print (run: lake build mini-print)" >&2; exit 2; }
+mkdir -p "$to"
+for part in alloc free number array small hash string secret; do
+  "$printer" "$part" > "$to/$part.c"
+done
+# Lean 4.38+ defines `lean_nat_shiftl` and `lean_string_push` as `static inline` fast paths
+# delegating to `lean_nat_big_shiftl` and `lean_string_push_cold`.
+if command -v lean >/dev/null 2>&1; then
+  leanh="$(lean --print-prefix)/include/lean/lean.h"
+  if [[ -f "$leanh" ]] && grep -q 'lean_nat_big_shiftl' "$leanh"; then
+    python3 - "$to/small.c" "$to/string.c" <<'PY'
+import pathlib, sys
+for path, old, new in [
+    (sys.argv[1], "\nlean_object * lean_nat_shiftl(", "\nlean_object * lean_nat_big_shiftl("),
+    (sys.argv[2], "\nlean_object * lean_string_push(", "\nlean_object * lean_string_push_cold("),
+]:
+    p = pathlib.Path(path)
+    p.write_text(p.read_text().replace(old, new, 1))
+PY
+  fi
+fi

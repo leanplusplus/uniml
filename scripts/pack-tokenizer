@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Packs a Hugging Face tokenizer.json (byte-level BPE, as Qwen's is) into the flat file the guest reads.
+
+    scripts/pack-tokenizer tokenizer.json tokens.bin [reference.json reference.txt]
+
+The file, all numbers 32 bits and least significant byte first:
+
+    "UNIMLTOK"            8 bytes
+    version               1
+    tokens                how many ids there are
+    plain                 ids below this are made by joining pairs; the rest are found whole in text
+    joins                 how many pairs join
+    byte ids              256 numbers: the id of each single byte
+    offsets               tokens + 1 numbers: where each id's bytes start in what follows
+    bytes                 every id's bytes, end to end, then zeros to a multiple of 4
+    joins                 for each, four numbers: left id, right id, rank, joined id; sorted by (left, right)
+    zeros                 to a multiple of 4096
+
+The guest hashes the file and says the hash. It checks every number it uses from it.
+
+With two more arguments, also turns a list of {"text", "ids"} into lines the guest's check reads:
+the text's bytes in hex (or - for none), C if the text is composed (NFC) and N if not, then the ids.
+"""
+import json
+import struct
+import sys
+import unicodedata
+
+
+def byte_level():
+    """The letters GPT-2's byte-level scheme writes each byte as."""
+    keep = list(range(ord("!"), ord("~") + 1)) + list(range(0xA1, 0xAD)) + list(range(0xAE, 0x100))
+    letters = {}
+    spare = 0
+    for b in range(256):
+        if b in keep:
+            letters[chr(b)] = b
+        else:
+            letters[chr(256 + spare)] = b
+            spare += 1
+    return letters
+
+
+def main():
+    if len(sys.argv) not in (3, 5):
+        sys.exit(__doc__)
+    t = json.load(open(sys.argv[1], encoding="utf-8"))
+    model = t["model"]
+    if model["type"] != "BPE" or model.get("continuing_subword_prefix") or model.get("end_of_word_suffix"):
+        sys.exit("pack-tokenizer: not a plain byte-level BPE tokenizer")
+    letters = byte_level()
+    vocab = model["vocab"]
+    plain = len(vocab)
+    content = [None] * plain
+    for word, i in vocab.items():
+        content[i] = bytes(letters[ch] for ch in word)
+    if any(c is None for c in content):
+        sys.exit("pack-tokenizer: ids with no token")
+    for a in t["added_tokens"]:
+        if a["id"] != len(content) or a["lstrip"] or a["rstrip"] or a["single_word"] or a["normalized"]:
+            sys.exit(f"pack-tokenizer: added token {a['content']!r} is of a kind this does not pack")
+        content.append(a["content"].encode("utf-8"))
+    ids = {c: i for i, c in enumerate(content[:plain])}
+    single = [ids[bytes([b])] for b in range(256)]
+    joins = []
+    for rank, pair in enumerate(model["merges"]):
+        left, right = pair if isinstance(pair, list) else pair.split(" ")
+        l = bytes(letters[ch] for ch in left)
+        r = bytes(letters[ch] for ch in right)
+        joins.append((ids[l], ids[r], rank, ids[l + r]))
+    joins.sort()
+    blob = b"".join(content)
+    offsets = [0]
+    for c in content:
+        offsets.append(offsets[-1] + len(c))
+    out = b"UNIMLTOK" + struct.pack("<4I", 1, len(content), plain, len(joins))
+    out += struct.pack("<256I", *single)
+    out += struct.pack(f"<{len(offsets)}I", *offsets)
+    out += blob + b"\0" * (-len(blob) % 4)
+    out += b"".join(struct.pack("<4I", *j) for j in joins)
+    out += b"\0" * (-len(out) % 4096)
+    open(sys.argv[2], "wb").write(out)
+    print(f"{len(content)} ids, {plain} plain, {len(joins)} joins, {len(out)} bytes")
+    if len(sys.argv) == 5:
+        with open(sys.argv[4], "w") as f:
+            for case in json.load(open(sys.argv[3], encoding="utf-8")):
+                text = case["text"]
+                composed = "C" if unicodedata.is_normalized("NFC", text) else "N"
+                f.write(" ".join([text.encode("utf-8").hex() or "-", composed] + [str(i) for i in case["ids"]]) + "\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Has an image start Lean's own library for running only, and checks that nothing it runs is left unmade.
+
+    scripts/runtime-start START.c SOURCE.c...        (writes START.c; prints the linker's arguments, one a line)
+    scripts/runtime-start --check WHOLE.map IMAGE.map
+
+A compiled Lean module starts by running the start-up routine of every module it imports, and that
+routine builds the module's constants. Lean's library (Init, Std, Lean) has three such routines a
+module: `runtime_initialize_M` builds what a running program can use, `meta_initialize_M` builds what
+only the compiler uses while it compiles (the parts of tactics and of syntax), and `initialize_M` does
+both and calls `initialize_` of M's imports, so it reaches all of both kinds across the whole library.
+A program whose own files are written the older way, as this project's are, calls `initialize_M`. For
+the smallest app here that was 0.7 MB of a 1.4 MB image, built at every start and never read.
+
+Lean's own compiler has a program whose main file is written the newer way call
+`runtime_initialize_M` alone (`emitMainFn` in Lean/Compiler/LCNF/EmitC.lean), so that is a start the
+library is made for. This gives the same start to a program written the older way. The first form
+reads the C that Lake compiled from the program's Lean (SOURCE.c...), finds every `initialize_M` of the
+library that it calls, and writes START.c, which defines for each a `__wrap_initialize_M` that calls
+`runtime_initialize_M`. With the arguments it prints (`--wrap=initialize_M`), the linker sends the
+program's calls there, and the routines that build the compiler's constants are no longer reached and
+are left out of the image with everything only they used.
+
+What could go wrong is that code which runs reads a constant only `meta_initialize_M` builds. The
+newer way of writing a file forbids that and the older does not, so it is checked. The second form is
+given the linker's map of the program linked whole (WHOLE.map) and of the image as it will be
+(IMAGE.map). A constant built at start-up is built by a function `_init_NAME`. Every constant that is
+in the image, and has such a function in the whole program, must have that function in the image too:
+the image holds a function only if something that runs can reach it, so a constant whose maker is
+missing is one that would be read without ever being built. The check fails if there is one.
+
+What the check does not see: a start-up routine that was run for something it does other than build
+a constant with a name. The library's own, in the phase that is kept, still run."""
+import re, sys
+
+def wraps(sources):
+    found = set()
+    for path in sources:
+        with open(path, errors="replace") as f:
+            found.update(re.findall(r"\b(initialize_(?:Init|Std|Lean)(?:_\w+)?)\(builtin\)", f.read()))
+    return sorted(found)
+
+def symbols(path):
+    """Every symbol a map of lld's lists."""
+    out = set()
+    with open(path, errors="replace") as f:
+        for line in f:
+            m = re.match(r"\s*[0-9a-f]+\s+[0-9a-f]+\s+[0-9a-f]+\s+\d+\s{9,}(\S+)\s*$", line)
+            if m: out.add(m.group(1))
+    return out
+
+if len(sys.argv) == 4 and sys.argv[1] == "--check":
+    whole, image = symbols(sys.argv[2]), symbols(sys.argv[3])
+    if not whole or not image: sys.exit("runtime-start: a map with no symbols in it")
+    made = {s[len("_init_"):] for s in whole if s.startswith("_init_")}
+    unmade = sorted(s for s in image if s in made and "_init_" + s not in image)
+    if unmade:
+        print(f"runtime-start: {len(unmade)} constants are in the image and what builds them is not:", file=sys.stderr)
+        for s in unmade[:20]: print(f"  {s}", file=sys.stderr)
+        sys.exit(1)
+elif len(sys.argv) >= 3 and not sys.argv[1].startswith("-"):
+    names = wraps(sys.argv[2:])
+    if not names: sys.exit("runtime-start: no call to Lean's library's start-up in the sources given")
+    with open(sys.argv[1], "w") as f:
+        f.write("/* Written by scripts/runtime-start, which says why. */\n#include <lean/lean.h>\n")
+        for name in names:
+            f.write(f"lean_object *runtime_{name}(uint8_t builtin);\n"
+                    f"lean_object *__wrap_{name}(uint8_t builtin) {{ return runtime_{name}(builtin); }}\n")
+    for name in names: print(f"--wrap={name}")
+else:
+    sys.exit(__doc__)

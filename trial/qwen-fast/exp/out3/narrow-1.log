@@ -1,0 +1,31 @@
+device: NVIDIA H100 NVL (NVK GH100)
+weights: 1192431616 bytes loaded in 270 ms
+prompt: 23 tokens
+ids: 785 12884 7952 6303 1576 315 279 1616 39020 83161 448 279 9237 594 16566 13 3197 39020 16211 1526 279 16566 11 432 1136 10175 279 23327 92859 320 12203 3100 8 803 1091 5021 92859 320 1151 323 18575 3100 568 1096 71816 11137 279 6303 3100 311 387 36967 803 11 3259 279 12884 4994 6303 13 22406 11 279 9237 594 16566 14056 1075 264 93610 11 57118 323 78735 287 279 3100 1119 2155 7987 11 892 42972 311 279 6303 1894 582 1490 13 758 2805 11 279 6303 1894 315 279 12884 374 4152 311 279 71816 315 39020 553 279 16566 13 4710 14037 1616 311 10339 432 374 429 279 6303 3100 374 36967 803 553 279 16566 11
+prompt: 22 tokens before the last in 182 ms: 120.8 tokens/second
+generated: 128 tokens in 556 ms: 230.0 tokens/second
+of that, from submission to done: 482 ms, 3.764 ms a token
+each launch 200 times in one submission, at position 149, microseconds for one:
+  shader       row  groups  with recording  submission to done
+  embed          0      16             3.7                2.4
+  matvec_n       1     257             8.0                6.9
+  sum_norm       2      64             5.7                4.0
+  qk_rope        3      48             8.9                7.3
+  att_scores     4      38            12.0               10.3
+  att_mix        5     256             7.9                5.2
+  att_join       6      32             5.7                3.4
+  matvec_o       7     128             7.6                6.5
+  x_add          8      16             6.0                4.5
+  matvec_n       9     385             9.8                8.2
+  silu          10      48             5.9                4.4
+  matvec_d      11     128            10.1                8.5
+  x_add         12      16             6.1                4.4
+  matvec_n     337    9497           142.3              140.7
+  sum_norm     338    2374            13.8               12.0
+  amax1        339      38            11.7                9.6
+  amax2        340       1            10.7                9.1
+  amax2        341       1             7.7                6.0
+one token's 342 launches, from the table (layer 0's taken 28 times): 2.814 ms with recording, 2.244 ms submission to done
+one token's 342 launches in order, 20 times in one submission: 3.561 ms a token with recording, 3.081 ms submission to done
+against the bf16 reference: the first 66 of 128 generated ids are the same
+against PyTorch in 32-bit floats: the first 128 of 128 generated ids are the same

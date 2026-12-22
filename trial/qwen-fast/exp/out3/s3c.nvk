@@ -1,0 +1,22 @@
+device: NVIDIA H100 NVL (NVK GH100)
+empty_1x64                         1 groups  least     1.80  middle     1.84 microseconds
+qkv_p16_w2 | o_p32_w2 | gu_p16_w2 | dn_p32_w2     128 groups  least    18.89  middle    18.96 microseconds
+empty_1x64                         1 groups  least     1.88  middle     1.90 microseconds
+qkv_p16_w2 | o_p32_w2 | gu_p16_w2 | dn_p32_w2     128 groups  least    18.93  middle    18.97 microseconds
+cold:qkv_p16_w2 | cold:o_p32_w2 | cold:gu_p16_w2 | cold:dn_p32_w2     128 groups  least    31.41  middle    31.61 microseconds
+cold:qkv_p8_w2 | cold:o_p16_w2 | cold:gu_p8_w2 | cold:dn_p16_w2      64 groups  least    49.46  middle    50.26 microseconds
+cold:qkv_p32_w2 | cold:o_p64_w2 | cold:gu_p32_w2 | cold:dn_p64_w2     256 groups  least    32.23  middle    32.28 microseconds
+cold:qkv_p64_w2 | cold:o_p64_w2 | cold:gu_p64_w2 | cold:dn_p64_w2     256 groups  least    30.32  middle    30.37 microseconds
+qkv_p16_b2 | o_p32_b2 | gu_p16_b2 | dn_p32_b2     128 groups  least    19.37  middle    19.39 microseconds
+cold:qkv_p16_b2 | cold:o_p32_b2 | cold:gu_p16_b2 | cold:dn_p32_b2     128 groups  least    26.17  middle    26.20 microseconds
+qkv_p16_b4 | o_p32_b4 | gu_p16_b4 | dn_p32_b4     128 groups  least    20.78  middle    20.82 microseconds
+cold:qkv_p16_b4 | cold:o_p32_b4 | cold:gu_p16_b4 | cold:dn_p32_b4     128 groups  least    26.64  middle    26.74 microseconds
+cold:qkv_p32_b2 | cold:o_p64_b2 | cold:gu_p32_b2 | cold:dn_p64_b2     256 groups  least    30.39  middle    30.47 microseconds
+qkv_p16_w0 | o_p32_w0 | gu_p16_w0 | dn_p32_w0     128 groups  least    28.18  middle    28.19 microseconds
+cold:qkv_p16_w0 | cold:o_p32_w0 | cold:gu_p16_w0 | cold:dn_p32_w0     128 groups  least    37.47  middle    37.91 microseconds
+cold:qkv_p16_w2                  256 groups  least     7.73  middle     7.75 microseconds
+cold:o_p32_w2                    128 groups  least     7.08  middle     7.09 microseconds
+cold:gu_p16_w2                   384 groups  least     8.57  middle     8.70 microseconds
+cold:dn_p32_w2                   128 groups  least     9.26  middle     9.28 microseconds
+cold:qkv_p16_w2 + cold:pf2_o | cold:o_p32_w2 + cold:pf2_gu | cold:gu_p16_w2 + cold:pf2_dn | cold:dn_p32_w2 + cold+:pf2_qkv    1024 groups  least    36.80  middle    37.64 microseconds
+cold:qkv_p16_w2 + cold:pf8_o | cold:o_p32_w2 + cold:pf8_gu | cold:gu_p16_w2 + cold:pf8_dn | cold:dn_p32_w2 + cold+:pf8_qkv     256 groups  least    38.04  middle    38.13 microseconds

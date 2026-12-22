@@ -1,0 +1,69 @@
+#version 450
+// The attention mix, first half. For each of the 2048 values of the result, the positions so far
+// are shared out among 8 threads, so that no thread has a long run of work: one thread alone is
+// slow on this card, however many of them there are.
+//
+// Thread i is chunk i % 8 of value i / 8. A value belongs to query head (i / 8) / 128. The chunk
+// takes its own run of positions and does a softmax over them alone: the largest score m of the
+// run, then den = sum(exp(score - m)) and num = sum(exp(score - m) * value). It writes m, den and
+// num to mx[4 i], mx[4 i + 1], mx[4 i + 2]. mx[4 i + 3] is not written. att_join puts the eight
+// together. A chunk with no positions writes the lowest float, 0 and 0.
+//
+// The positions are taken four at a time. Position t of head h has its score at s[h * p[1] + t]
+// and its value at vc[p[0] + (key head * 128 + d) * p[1] + t], so four positions are next to
+// each other in both. Loads past the present position are masked, not skipped, and the last
+// index is held inside the caches.
+//
+// Bindings: P parameters, G position, S scores, VC value cache, MX the chunks.
+// p[0]: the layer's first element in the value cache, p[1]: positions the caches hold (a multiple
+// of 4), p[2]: log2 of the query heads that share a value head. g[0]: the position.
+// Launch values * 8 / 64 groups of 64: 256 for 2048 values.
+//
+// With NARROW defined the buffers are plain float arrays and every load is one word. The sums are
+// the same.
+#ifdef NARROW
+#define F4 float
+#define LDF(a, i) vec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#else
+#define F4 vec4
+#define LDF(a, i) a[i]
+#endif
+#ifndef CHUNKS
+#define CHUNKS 8
+#endif
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };
+layout(set = 0, binding = 1) readonly buffer G { uint g[]; };
+layout(set = 0, binding = 2) readonly buffer S { F4 s[]; };
+layout(set = 0, binding = 3) readonly buffer VC { F4 vc[]; };
+layout(set = 0, binding = 4) writeonly buffer MX { float mx[]; };
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  uint c = i % uint(CHUNKS), el = i / uint(CHUNKS);
+  uint h = el >> 7, d = el & 127u;
+  uint n = g[0] + 1u;                  // positions so far, this one included
+  uint nq = (n + 3u) >> 2;             // groups of four positions, the last maybe not full
+  uint len = (nq + uint(CHUNKS - 1)) / uint(CHUNKS);   // groups in a chunk
+  uint last = p[1] / 4u - 1u;
+  uint sb = h * p[1] / 4u;
+  uint vb = (p[0] + ((h >> p[2]) * 128u + d) * p[1]) / 4u;
+  float m = -3.4028234e38;
+  for (uint j = 0u; j < len; j++) {
+    uint tq = c * len + j;
+    bvec4 in_range = lessThan(uvec4(4u * tq) + uvec4(0u, 1u, 2u, 3u), uvec4(n));
+    vec4 sv = mix(vec4(-3.4028234e38), LDF(s, sb + min(tq, last)), in_range);
+    m = max(max(m, max(sv.x, sv.y)), max(sv.z, sv.w));
+  }
+  vec4 den = vec4(0.0), num = vec4(0.0);
+  for (uint j = 0u; j < len; j++) {
+    uint tq = c * len + j;
+    bvec4 in_range = lessThan(uvec4(4u * tq) + uvec4(0u, 1u, 2u, 3u), uvec4(n));
+    vec4 e = mix(vec4(0.0), exp(LDF(s, sb + min(tq, last)) - m), in_range);
+    vec4 v = mix(vec4(0.0), LDF(vc, vb + min(tq, last)), in_range);
+    den += e;
+    num += e * v;
+  }
+  mx[4u * i] = m;
+  mx[4u * i + 1u] = (den.x + den.y) + (den.z + den.w);
+  mx[4u * i + 2u] = (num.x + num.y) + (num.z + num.w);
+}

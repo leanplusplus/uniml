@@ -1,0 +1,21 @@
+#version 450
+// Batched token embedding for prefill (1 <= n <= 64).
+// Writes X[t, i] = bf16_to_fp32(W_embed[tok[t] * hidden + i]) for t in 0..n-1, i in 0..hidden-1.
+// Launch (n * hidden + 63) / 64 groups of 64 (exact: n * hidden / 64, since hidden is a multiple of 64).
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };      // flat weights file (embedding at word 0)
+layout(set = 0, binding = 1) readonly buffer P { uint p[]; };      // p[0]: hidden size
+layout(set = 0, binding = 2) readonly buffer CTRL { uint ctrl[]; }; // ctrl[0]: basePos, ctrl[1]: n
+layout(set = 0, binding = 3) readonly buffer TOK { uint tok[]; };  // tok[0..n-1]: token ids
+layout(set = 0, binding = 4) writeonly buffer X { float x[]; };    // out: [n, hidden]
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint hidden = p[0];
+  uint n = ctrl[1];
+  if (idx >= n * hidden) return;
+  uint t = idx / hidden;
+  uint i = idx - t * hidden;
+  uint e = tok[t] * hidden + i;
+  uint u = w[e >> 1];
+  x[idx] = uintBitsToFloat((u >> ((e & 1u) * 16u)) << 16);
+}

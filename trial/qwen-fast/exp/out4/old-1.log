@@ -1,0 +1,31 @@
+device: NVIDIA H100 NVL (NVK GH100)
+weights: 1192431616 bytes loaded in 353 ms
+prompt: 23 tokens
+ids: 785 12884 7952 6303 1576 315 279 1616 39020 83161 448 279 9237 594 16566 13 3197 39020 16211 1526 279 16566 11 432 1136 10175 279 23327 92859 320 12203 3100 8 803 1091 5021 92859 320 1151 323 18575 3100 568 1096 71816 11137 279 6303 3100 311 387 36967 803 11 3259 279 12884 4994 6303 13 22406 11 279 9237 594 16566 14056 1075 264 93610 11 57118 323 78735 287 279 3100 1119 2155 7987 11 892 42972 311 279 6303 1894 582 1490 13 758 2805 11 279 6303 1894 315 279 12884 374 4152 311 279 71816 315 39020 553 279 16566 13 4710 14037 1616 311 10339 432 374 429 279 6303 3100 374 36967 803 553 279 16566 11
+prompt: 22 tokens before the last in 269 ms: 81.9 tokens/second
+generated: 128 tokens in 770 ms: 166.3 tokens/second
+each launch 200 times in one submission, at position 149:
+  embed       row  -1      16 groups       3.9 microseconds
+  sumsq       row  -1       1 groups       4.3 microseconds
+  rmsnorm     row   1      16 groups       5.8 microseconds
+  matvec      row   2     512 groups       9.7 microseconds
+  sum_parts   row   3      64 groups       9.2 microseconds
+  qk_rope     row   4      64 groups       7.6 microseconds
+  att_scores  row   5      38 groups      15.5 microseconds
+  att_mix     row   6      32 groups      24.1 microseconds
+  matvec      row   7     128 groups       9.3 microseconds
+  sum_parts   row   8      16 groups       9.2 microseconds
+  sumsq       row  -1       1 groups       4.2 microseconds
+  rmsnorm     row  10      16 groups       5.7 microseconds
+  matvec      row  11     768 groups      12.0 microseconds
+  silu_mul    row  -1      48 groups      14.9 microseconds
+  matvec      row  13     128 groups      11.6 microseconds
+  sum_parts   row  14      16 groups       9.2 microseconds
+  sumsq       row  -1       1 groups       4.1 microseconds
+  rmsnorm     row 449      16 groups       5.6 microseconds
+  matvec      row 450   18992 groups     170.0 microseconds
+  sum_parts   row 451    2374 groups      11.1 microseconds
+  argmax1     row 452      10 groups      49.0 microseconds
+  argmax2     row 453       1 groups      70.3 microseconds
+against the bf16 reference: the first 66 of 128 generated ids are the same
+against PyTorch in 32-bit floats: the first 128 of 128 generated ids are the same

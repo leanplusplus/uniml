@@ -1,0 +1,40 @@
+#version 450
+// First of three steps that pick the largest logit. Thread j looks at logits 64 j .. 64 j + 63
+// and writes the largest and where it is. Of equal values the lowest index wins. Threads past
+// the last logit write the lowest float, so the next step needs no count. Two tokens can be
+// named that are never picked, whatever their logits: that is how the end tokens are kept out
+// when a fixed number of tokens is wanted. 0xffffffff names none.
+// The number of logits must be a multiple of 64. Launch enough groups of 64 to make a multiple
+// of 64 threads that covers them: for 151936 logits, 2374 threads have work, so 38 groups.
+#ifdef NARROW
+#define F4 float
+#define LDF(a, i) vec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#else
+#define F4 vec4
+#define LDF(a, i) a[i]
+#endif
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };     // p[0]: how many logits, p[1] and p[2]: tokens never to pick
+layout(set = 0, binding = 1) readonly buffer L { F4 l[]; };       // in: the logits
+layout(set = 0, binding = 2) writeonly buffer BV { float bv[]; }; // out: the largest of each 64
+layout(set = 0, binding = 3) writeonly buffer BI { uint bi[]; };  // out: its index
+void main() {
+  uint j = gl_GlobalInvocationID.x;
+  uint lo = j * 64u, never0 = p[1], never1 = p[2];
+  float best = -3.4028234e38;       // the lowest float: any logit that may be picked beats it
+  uint at = lo;
+  if (lo < p[0]) {
+    for (uint k = 0u; k < 16u; k++) {
+      vec4 v = LDF(l, j * 16u + k);
+      for (uint c = 0u; c < 4u; c++) {
+        uint row = lo + 4u * k + c;
+        bool take = v[c] > best;
+        take = (row == never0 || row == never1) ? false : take;
+        best = take ? v[c] : best;
+        at = take ? row : at;
+      }
+    }
+  }
+  bv[j] = best;
+  bi[j] = at;
+}

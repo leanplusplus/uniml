@@ -1,0 +1,37 @@
+#version 450
+// Finishes a matvec_n launch. For row r it adds up the 16 partial sums, and multiplies by the
+// one number the RMSNorm divides by, 1 / sqrt(mean(x * x) + 1e-6), taken from the 32 sums of
+// squares that the same matvec_n launch left in SS. Every thread adds those 32 up for itself, in
+// the same order, so all rows are scaled by the same number.
+//
+// Rows below p[0] go to y[r]. Rows from p[0] on are v for the value cache, which is kept turned
+// round, [layer][element][position], so that att_mix reads a run of positions in one load: row r
+// goes to vc[p[1] + (r - p[0]) * p[2] + position].
+//
+// It is launched twice a token over different buffers: after q, k and v (p[0] = 3072: q and k
+// to QKV, v to the cache), and after the logits (p[0] = 151936: all to LOGITS, and the cache is
+// not touched). One thread for each row: launch rows / 64 groups of 64.
+#ifdef NARROW
+#define F4 float
+#define LDF(a, i) vec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#else
+#define F4 vec4
+#define LDF(a, i) a[i]
+#endif
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };     // p[0]: rows that go to y, p[1]: the layer's first element in the value cache, p[2]: positions the caches hold, p[3]: 1 / hidden size, as the bits of a float
+layout(set = 0, binding = 1) readonly buffer G { uint g[]; };     // g[0]: the position
+layout(set = 0, binding = 2) readonly buffer SS { float ss[]; };  // in: 32 sums of squares
+layout(set = 0, binding = 3) readonly buffer PART { F4 part[]; }; // in: 16 values for each row
+layout(set = 0, binding = 4) writeonly buffer Y { float y[]; };   // out: QKV or LOGITS
+layout(set = 0, binding = 5) writeonly buffer VC { float vc[]; }; // out: the value cache
+void main() {
+  uint r = gl_GlobalInvocationID.x;
+  vec4 e = vec4(0.0);
+  for (uint c = 0u; c < 32u; c += 4u) e += vec4(ss[c], ss[c + 1u], ss[c + 2u], ss[c + 3u]);
+  float scale = inversesqrt(((e.x + e.y) + (e.z + e.w)) * uintBitsToFloat(p[3]) + 1e-6);
+  vec4 a = (LDF(part, 4u * r) + LDF(part, 4u * r + 1u)) + (LDF(part, 4u * r + 2u) + LDF(part, 4u * r + 3u));
+  float sum = ((a.x + a.y) + (a.z + a.w)) * scale;
+  if (r < p[0]) y[r] = sum;
+  else vc[p[1] + (r - p[0]) * p[2] + g[0]] = sum;
+}

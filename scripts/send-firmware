@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Sends an H100's three firmware files to a running gpu-boot image and tells it to start the card.
+
+    scripts/send-firmware /lib/firmware/nvidia [version] [host:port]
+
+The files are those Linux distributions ship for the open driver, under nvidia/gh100/gsp and
+nvidia/ga102/gsp, packed with zstd or not. The version defaults to 570.144, the address to
+127.0.0.1:5035, where scripts/run-gpu forwards the guest's port 5005.
+
+What is sent: a letter (f first-stage image, b boot loader, g the firmware proper, s start, c set
+up a channel and try it, w/W a model's weights from the file UNIML_WEIGHTS names, v/V secondary
+weights from UNIML_SMALL_WEIGHTS, L fast virtio-blk load when UNIML_WEIGHTS_BLK=1 or
+UNIML_SMALL_WEIGHTS_BLK=1 with optional UNIML_FULL_READBACK=1, t a packed tokenizer
+from the file UNIML_TOKENS names, i token ids from UNIML_IDS, p a question from UNIML_ASK, a a
+question from UNIML_PROVE asked for proof with the challenge UNIML_CHALLENGE, k attested sealing
+key request, e HPKE-sealed question when UNIML_SEAL=1), four bytes of length, the bytes. What comes
+back is text, printed as it arrives. The files are NVIDIA's and signed; the card checks them.
+Nothing here does.
+"""
+import hashlib
+import hmac
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+
+HPKE_KEM_SUITE = b"KEM" + struct.pack(">H", 0x0020)
+HPKE_SUITE = b"HPKE" + struct.pack(">HHH", 0x0020, 0x0001, 0x0003)
+INFO_QUESTION = b"uniml sealed question v1"
+INFO_ANSWER = b"uniml sealed answer v1"
+
+
+def _hkdf_extract(salt, ikm):
+    return hmac.new(salt if salt else bytes(32), ikm, hashlib.sha256).digest()
+
+
+def _hkdf_expand(prk, info, length):
+    out = bytearray()
+    t = b""
+    counter = 1
+    while len(out) < length:
+        t = hmac.new(prk, t + info + bytes([counter]), hashlib.sha256).digest()
+        out.extend(t)
+        counter += 1
+    return bytes(out[:length])
+
+
+def _labeled_extract(suite, salt, label, ikm):
+    return _hkdf_extract(salt, b"HPKE-v1" + suite + label + ikm)
+
+
+def _labeled_expand(suite, prk, label, info, length):
+    return _hkdf_expand(prk, struct.pack(">H", length) + b"HPKE-v1" + suite + label + info, length)
+
+
+def _hpke_keys(dh, enc, recipient_pub, info):
+    if dh == bytes(32):
+        raise ValueError("all-zero X25519 shared secret")
+    eae_prk = _labeled_extract(HPKE_KEM_SUITE, b"", b"eae_prk", dh)
+    shared = _labeled_expand(HPKE_KEM_SUITE, eae_prk, b"shared_secret", enc + recipient_pub, 32)
+    psk_id_hash = _labeled_extract(HPKE_SUITE, b"", b"psk_id_hash", b"")
+    info_hash = _labeled_extract(HPKE_SUITE, b"", b"info_hash", info)
+    context = b"\x00" + psk_id_hash + info_hash
+    secret = _labeled_extract(HPKE_SUITE, shared, b"secret", b"")
+    key = _labeled_expand(HPKE_SUITE, secret, b"key", context, 32)
+    nonce = _labeled_expand(HPKE_SUITE, secret, b"base_nonce", context, 12)
+    return key, nonce
+
+
+def hpke_seal(ephemeral_priv, recipient_pub, info, aad, plain):
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+    sk = X25519PrivateKey.from_private_bytes(ephemeral_priv)
+    enc = sk.public_key().public_bytes_raw()
+    dh = sk.exchange(X25519PublicKey.from_public_bytes(recipient_pub))
+    key, nonce = _hpke_keys(dh, enc, recipient_pub, info)
+    return enc, ChaCha20Poly1305(key).encrypt(nonce, plain, aad)
+
+
+def hpke_open(secret_priv, enc, info, aad, sealed):
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+    sk = X25519PrivateKey.from_private_bytes(secret_priv)
+    pub = sk.public_key().public_bytes_raw()
+    dh = sk.exchange(X25519PublicKey.from_public_bytes(enc))
+    key, nonce = _hpke_keys(dh, enc, pub, info)
+    return ChaCha20Poly1305(key).decrypt(nonce, sealed, aad)
+
+
+def find_firmware_path(root, family, name, version):
+    path = os.path.join(root, family, "gsp", f"{name}-{version}.bin")
+    if os.path.exists(path):
+        return path
+    if os.path.exists(path + ".zst"):
+        return path + ".zst"
+    return None
+
+
+def read(root, family, name, version):
+    path = find_firmware_path(root, family, name, version)
+    if path is None:
+        sys.exit(f"send-firmware: no {os.path.join(root, family, 'gsp', f'{name}-{version}.bin')}[.zst]")
+    if path.endswith(".zst"):
+        return subprocess.run(["zstd", "-d", "-c", "-q", os.path.realpath(path)],
+                              check=True, stdout=subprocess.PIPE).stdout
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def exchange(host, port, payload, timeout=120):
+    with socket.create_connection((host, port), timeout=timeout) as s:
+        s.sendall(payload)
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            said = s.recv(65536)
+            if not said:
+                break
+            chunks.append(said)
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
+def hex_field(text, name):
+    prefix = name + ": "
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            return bytes.fromhex(line[len(prefix):].strip())
+    return None
+
+
+def run_sealed(host, port, prove, gsp_path):
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+    checker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check-answer")
+    key_challenge = bytes.fromhex(os.environ["UNIML_KEY_CHALLENGE"]) if os.environ.get("UNIML_KEY_CHALLENGE") else os.urandom(32)
+    if len(key_challenge) != 32:
+        sys.exit("send-firmware: UNIML_KEY_CHALLENGE must be 32 bytes")
+
+    # 1. Fetch attested sealing key + GPU evidence ('k') and verify before sending any prompt.
+    key_resp = exchange(host, port, b"k" + (32).to_bytes(4, "big") + key_challenge)
+    key_out_path = os.environ.get("UNIML_KEY_OUT")
+    tmp_files = []
+    try:
+        if not key_out_path:
+            fd, key_out_path = tempfile.mkstemp(prefix="uniml-key-", suffix=".txt")
+            os.close(fd)
+            tmp_files.append(key_out_path)
+        with open(key_out_path, "w") as f:
+            f.write(key_resp)
+
+        cmd = [sys.executable, checker, "--key", key_challenge.hex(), key_out_path]
+        if os.environ.get("UNIML_ALLOW_ORDINARY") != "1":
+            cmd.append("--require-cc")
+        if os.environ.get("UNIML_WEIGHTS"):
+            cmd += ["--weights", os.environ["UNIML_WEIGHTS"]]
+        if os.environ.get("UNIML_TOKENS"):
+            cmd += ["--tokens", os.environ["UNIML_TOKENS"]]
+        fw_gsp = os.environ.get("UNIML_FIRMWARE_GSP") or gsp_path
+        if fw_gsp:
+            cmd += ["--firmware-gsp", fw_gsp]
+        if os.environ.get("UNIML_IMAGE"):
+            cmd += ["--image", os.environ["UNIML_IMAGE"]]
+        if os.environ.get("UNIML_GPU_RIM"):
+            cmd += ["--gpu-rim", os.environ["UNIML_GPU_RIM"]]
+        if os.environ.get("UNIML_VERIFIER"):
+            qout = os.environ.get("UNIML_KEY_QUOTE_OUT")
+            if not qout:
+                fd, qout = tempfile.mkstemp(prefix="uniml-key-quote-", suffix=".bin")
+                os.close(fd)
+                tmp_files.append(qout)
+            cmd += ["--quote-out", qout, "--verifier", os.environ["UNIML_VERIFIER"]]
+
+        res = subprocess.run(cmd, text=True, capture_output=True)
+        sys.stdout.write(res.stdout)
+        if res.stderr:
+            sys.stderr.write(res.stderr)
+        sys.stdout.flush()
+        if res.returncode != 0:
+            sys.exit("send-firmware: key attestation failed; refusing to send prompt")
+
+        key_stmt = hex_field(key_resp, "key-statement")
+        if key_stmt is None or len(key_stmt) != 202:
+            sys.exit("send-firmware: missing or malformed key-statement")
+        seal_pub = key_stmt[9:41]
+
+        # 2. Seal the question + challenge + reply public key to the guest's attested X25519 key.
+        challenge = bytes.fromhex(os.environ["UNIML_CHALLENGE"]) if os.environ.get("UNIML_CHALLENGE") else os.urandom(32)
+        if len(challenge) != 32:
+            sys.exit("send-firmware: UNIML_CHALLENGE must be 32 bytes")
+        max_new = int(os.environ.get("UNIML_NEW", "200"))
+        reply_sk = os.urandom(32)
+        reply_pub = X25519PrivateKey.from_private_bytes(reply_sk).public_key().public_bytes_raw()
+        ephem_sk = os.urandom(32)
+
+        inner = challenge + reply_pub + struct.pack("<I", max_new) + prove.encode("utf-8")
+        enc, ct = hpke_seal(ephem_sk, seal_pub, INFO_QUESTION, b"", inner)
+        sealed_req = enc + ct
+        ans_resp = exchange(host, port, b"e" + len(sealed_req).to_bytes(4, "big") + sealed_req)
+
+        ans_out_path = os.environ.get("UNIML_ANSWER_OUT")
+        if ans_out_path:
+            with open(ans_out_path, "w") as f:
+                f.write(ans_resp)
+        reply_key_out = os.environ.get("UNIML_REPLY_KEY_OUT")
+        if reply_key_out:
+            fd = os.open(reply_key_out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(reply_sk.hex() + "\n")
+
+        # 3. Verify and decrypt the sealed answer locally.
+        if not ans_out_path:
+            fd, ans_out_path = tempfile.mkstemp(prefix="uniml-ans-", suffix=".txt")
+            os.close(fd)
+            tmp_files.append(ans_out_path)
+            with open(ans_out_path, "w") as f:
+                f.write(ans_resp)
+
+        cmd = [sys.executable, checker, challenge.hex(), str(max_new), prove, ans_out_path,
+               "--reply-key", reply_sk.hex()]
+        if os.environ.get("UNIML_ALLOW_ORDINARY") != "1":
+            cmd.append("--require-cc")
+        if os.environ.get("UNIML_WEIGHTS"):
+            cmd += ["--weights", os.environ["UNIML_WEIGHTS"]]
+        if os.environ.get("UNIML_TOKENS"):
+            cmd += ["--tokens", os.environ["UNIML_TOKENS"]]
+        if fw_gsp:
+            cmd += ["--firmware-gsp", fw_gsp]
+        if os.environ.get("UNIML_IMAGE"):
+            cmd += ["--image", os.environ["UNIML_IMAGE"]]
+        if os.environ.get("UNIML_GPU_RIM"):
+            cmd += ["--gpu-rim", os.environ["UNIML_GPU_RIM"]]
+        if os.environ.get("UNIML_VERIFIER"):
+            qout = os.environ.get("UNIML_QUOTE_OUT")
+            if not qout:
+                fd, qout = tempfile.mkstemp(prefix="uniml-ans-quote-", suffix=".bin")
+                os.close(fd)
+                tmp_files.append(qout)
+            cmd += ["--quote-out", qout, "--verifier", os.environ["UNIML_VERIFIER"]]
+
+        res = subprocess.run(cmd, text=True, capture_output=True)
+        sys.stdout.write(res.stdout)
+        if res.stderr:
+            sys.stderr.write(res.stderr)
+        sys.stdout.flush()
+        if res.returncode != 0:
+            sys.exit(res.returncode)
+    finally:
+        for p in tmp_files:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+def main():
+    if not 2 <= len(sys.argv) <= 4:
+        sys.exit(__doc__)
+    root = sys.argv[1]
+    version = sys.argv[2] if len(sys.argv) > 2 else "570.144"
+    host, _, port_s = (sys.argv[3] if len(sys.argv) > 3 else "127.0.0.1:5035").rpartition(":")
+    port = int(port_s)
+    seal = os.environ.get("UNIML_SEAL") == "1"
+    seal_only = os.environ.get("UNIML_SEAL_ONLY") == "1"
+    gsp_path = find_firmware_path(root, "ga102", "gsp", version) if not seal_only else os.environ.get("UNIML_FIRMWARE_GSP")
+
+    if not seal_only:
+        # For a card in confidential mode the first two are other images, which scripts/cc-images
+        # writes: UNIML_FMC and UNIML_LOADER name them.
+        def named(variable, family, name):
+            path = os.environ.get(variable)
+            if path:
+                with open(path, "rb") as f:
+                    return f.read()
+            return read(root, family, name, version)
+        files = [(b"f", named("UNIML_FMC", "gh100", "fmc")),
+                 (b"b", named("UNIML_LOADER", "gh100", "bootloader")),
+                 (b"g", read(root, "ga102", "gsp", version))]
+        timeout_s = int(os.environ.get("UNIML_TIMEOUT", "600"))
+        with socket.create_connection((host, port), timeout=timeout_s) as s:
+            for letter, body in files:
+                s.sendall(letter + len(body).to_bytes(4, "big") + body)
+            s.sendall(b"s" + (0).to_bytes(4, "big"))
+            if os.environ.get("UNIML_CHANNEL", "1") != "0":
+                s.sendall(b"c" + (0).to_bytes(4, "big"))
+            weights = os.environ.get("UNIML_WEIGHTS")
+            if weights:
+                # A model's weights, as one flat file whose length is a multiple of 4096.
+                wsize = os.path.getsize(weights)
+                if os.environ.get("UNIML_WEIGHTS_BLK") == "1":
+                    full_rb = 1 if os.environ.get("UNIML_FULL_READBACK", "0") == "1" else 0
+                    body = struct.pack(">BBQ", 0, full_rb, wsize)
+                    s.sendall(b"L" + len(body).to_bytes(4, "big") + body)
+                elif wsize >= (1 << 32):
+                    s.sendall(b"W" + wsize.to_bytes(8, "big"))
+                    with open(weights, "rb") as f:
+                        while piece := f.read(1 << 20):
+                            s.sendall(piece)
+                else:
+                    s.sendall(b"w" + wsize.to_bytes(4, "big"))
+                    with open(weights, "rb") as f:
+                        while piece := f.read(1 << 20):
+                            s.sendall(piece)
+            small_weights = os.environ.get("UNIML_SMALL_WEIGHTS")
+            if small_weights:
+                # Secondary (small) model weights: fast virtio-blk ('L') or TCP 'v' (<4 GiB) / 'V' (>=4 GiB).
+                swsize = os.path.getsize(small_weights)
+                if os.environ.get("UNIML_SMALL_WEIGHTS_BLK") == "1":
+                    full_rb = 1 if os.environ.get("UNIML_FULL_READBACK", "0") == "1" else 0
+                    body = struct.pack(">BBQ", 1, full_rb, swsize)
+                    s.sendall(b"L" + len(body).to_bytes(4, "big") + body)
+                elif swsize >= (1 << 32):
+                    s.sendall(b"V" + swsize.to_bytes(8, "big"))
+                    with open(small_weights, "rb") as f:
+                        while piece := f.read(1 << 20):
+                            s.sendall(piece)
+                else:
+                    s.sendall(b"v" + swsize.to_bytes(4, "big"))
+                    with open(small_weights, "rb") as f:
+                        while piece := f.read(1 << 20):
+                            s.sendall(piece)
+            tokens = os.environ.get("UNIML_TOKENS")
+            if tokens:
+                # A tokenizer packed by scripts/pack-tokenizer.
+                body = open(tokens, "rb").read()
+                s.sendall(b"t" + len(body).to_bytes(4, "big") + body)
+            ids = os.environ.get("UNIML_IDS")
+            if ids:
+                # "count through id id id ...": that many new tokens after the prompt with these ids;
+                # through is 1 to go on through the model's end tokens, 0 to stop at one.
+                body = b"".join(int(n).to_bytes(4, "little") for n in ids.split())
+                s.sendall(b"i" + len(body).to_bytes(4, "big") + body)
+            ask = os.environ.get("UNIML_ASK")
+            if ask:
+                body = int(os.environ.get("UNIML_NEW", "200")).to_bytes(4, "little") + ask.encode("utf-8")
+                s.sendall(b"p" + len(body).to_bytes(4, "big") + body)
+            prove = os.environ.get("UNIML_PROVE")
+            if prove and not seal:
+                # A question asked for proof: UNIML_CHALLENGE is the 32 bytes the asker chose, in hex.
+                body = (bytes.fromhex(os.environ["UNIML_CHALLENGE"])
+                        + int(os.environ.get("UNIML_NEW", "200")).to_bytes(4, "little") + prove.encode("utf-8"))
+                s.sendall(b"a" + len(body).to_bytes(4, "big") + body)
+            if os.environ.get("UNIML_PROFILE"):
+                s.sendall(b"q" + (0).to_bytes(4, "big"))
+            s.shutdown(socket.SHUT_WR)
+            while True:
+                said = s.recv(65536)
+                if not said:
+                    break
+                sys.stdout.write(said.decode("utf-8", "replace"))
+                sys.stdout.flush()
+
+    if seal:
+        prove = os.environ.get("UNIML_PROVE")
+        if not prove:
+            sys.exit("send-firmware: UNIML_SEAL=1 requires UNIML_PROVE")
+        run_sealed(host, port, prove, gsp_path)
+
+
+if __name__ == "__main__":
+    main()

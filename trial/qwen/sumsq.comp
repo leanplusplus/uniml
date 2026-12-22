@@ -1,0 +1,15 @@
+#version 450
+// First half of an RMSNorm over 1024 values: 64 sums of squares, 16 values to each.
+// ss[j] = x[16 j]^2 + ... + x[16 j + 15]^2. rmsnorm adds the 64 up. 1 group of 64.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };    // in, 1024
+layout(set = 0, binding = 1) writeonly buffer SS { float ss[]; }; // out, 64
+void main() {
+  uint j = gl_GlobalInvocationID.x;
+  float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+  for (uint c = 0u; c < 16u; c += 4u) {
+    float v0 = x[16u * j + c], v1 = x[16u * j + c + 1u], v2 = x[16u * j + c + 2u], v3 = x[16u * j + c + 3u];
+    s0 += v0 * v0; s1 += v1 * v1; s2 += v2 * v2; s3 += v3 * v3;
+  }
+  ss[j] = (s0 + s1) + (s2 + s3);
+}

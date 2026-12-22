@@ -1,0 +1,43 @@
+#version 450
+// Causal batched attention value mix for prefill (1 <= n <= 64).
+// One thread per (t, h, d) computes ATT[t, h * 128 + d] = sum_{p=0..basePos+t} S[t, h, p] * VC[layer, kvh*128 + d, p].
+// Uses vec4 loads across 4 positions at a time with NaN-safe masking on the tail vec4.
+//
+// Parameters:
+//   p[0]: c = layer * most * kDim
+//   p[1]: most (positions capacity of caches, multiple of 4, <= 8192)
+//   p[2]: qHeads (16 for 0.6B, 32 for 4B)
+//   p[3]: gqaLog2 (1 for 0.6B, 2 for 4B)
+// Launch n * qHeads * 128 / 64 groups of 64.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };        // p[0..3] as above
+layout(set = 0, binding = 1) readonly buffer CTRL { uint ctrl[]; };  // ctrl[0]: basePos, ctrl[1]: n
+layout(set = 0, binding = 2) readonly buffer S { vec4 s[]; };        // in: [n * qHeads, most]
+layout(set = 0, binding = 3) readonly buffer VC { vec4 vc[]; };      // in: [layer][kDim][pos]
+layout(set = 0, binding = 4) writeonly buffer ATT { float att[]; };  // out: [n, qHeads * 128]
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint basePos = ctrl[0];
+  uint n = ctrl[1];
+  uint qHeads = p[2];
+  uint qDim = qHeads << 7;
+  if (idx >= n * qDim) return;
+  uint t = idx / qDim;
+  uint el = idx - t * qDim;
+  uint h = el >> 7;
+  uint d = el & 127u;
+  uint len = basePos + t + 1u;
+  uint nq = (len + 3u) >> 2;
+  uint most4 = p[1] >> 2;
+  uint sb = (t * qHeads + h) * most4;
+  uint vb = (p[0] + ((h >> p[3]) * 128u + d) * p[1]) >> 2;
+
+  vec4 acc = vec4(0.0);
+  for (uint pq = 0u; pq < nq; pq++) {
+    bvec4 in_range = lessThan(uvec4(pq << 2) + uvec4(0u, 1u, 2u, 3u), uvec4(len));
+    vec4 wv = mix(vec4(0.0), s[sb + pq], in_range);
+    vec4 vv = mix(vec4(0.0), vc[vb + pq], in_range);
+    acc += wv * vv;
+  }
+  att[idx] = (acc.x + acc.y) + (acc.z + acc.w);
+}

@@ -1,0 +1,33 @@
+#version 450
+// A variant for bench.c of the launch that finishes a matvec into the hidden state:
+// x[r] += the sum of row r's PARTS partial sums, and xg[r] = x[r] * gain[r] for the next norm.
+// WIDE as in mv.comp. p[0]: word offset of the gains.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer P { uint p[]; };
+#if WIDE == 2
+layout(set = 0, binding = 2) readonly buffer PART { vec4 part[]; };
+#else
+layout(set = 0, binding = 2) readonly buffer PART { float part[]; };
+#endif
+layout(set = 0, binding = 3) buffer X { float x[]; };
+layout(set = 0, binding = 4) writeonly buffer XG { float xg[]; };
+void main() {
+  uint r = gl_GlobalInvocationID.x;
+  vec4 acc = vec4(0.0);
+  for (uint k = 0u; k < uint(PARTS / 4); k++) {
+#if WIDE == 2
+    acc += part[r * uint(PARTS / 4) + k];
+#elif WIDE == 1
+    uint i = ((r * uint(PARTS / 4) + k) & 0x0fffffffu) << 2;
+    acc += vec4(part[i], part[i + 1u], part[i + 2u], part[i + 3u]);
+#else
+    uint i = (r * uint(PARTS / 4) + k) * 4u;
+    acc += vec4(part[i], part[i + 1u], part[i + 2u], part[i + 3u]);
+#endif
+  }
+  float v = x[r] + ((acc.x + acc.y) + (acc.z + acc.w));
+  uint u = w[p[0] + (r >> 1)];
+  x[r] = v;
+  xg[r] = v * uintBitsToFloat((u >> ((r & 1u) * 16u)) << 16);
+}

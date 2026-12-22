@@ -1,0 +1,44 @@
+#version 450
+// Second and third step of picking the largest logit. Thread j looks at entries 64 j .. 64 j + 63
+// of the step before, each a value and the logit it came from, and writes the largest and its
+// logit's index. Of equal values the earliest entry wins, which is the lowest index.
+// It is launched twice, 1 group of 64 each time. The second step takes the 2432 entries amax1
+// wrote and leaves 64, of which the last 26 are the lowest float: p[0] = 2432, p[1] = 64. The
+// third takes those 64 and leaves one, whose index goes to tok[0]: p[0] = 64, p[1] = 1.
+#ifdef NARROW
+#define F4 float
+#define U4 uint
+#define LDF(a, i) vec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#define LDU(a, i) uvec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#else
+#define F4 vec4
+#define U4 uvec4
+#define LDF(a, i) a[i]
+#define LDU(a, i) a[i]
+#endif
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };       // p[0]: entries coming in, p[1]: threads that write
+layout(set = 0, binding = 1) readonly buffer BV { F4 bv[]; };       // in: values
+layout(set = 0, binding = 2) readonly buffer BI { U4 bi[]; };       // in: their indices
+layout(set = 0, binding = 3) writeonly buffer BV2 { float bv2[]; }; // out: the largest of each 64
+layout(set = 0, binding = 4) writeonly buffer BI2 { uint bi2[]; };  // out: its index. In the third step this is the token
+void main() {
+  uint j = gl_GlobalInvocationID.x;
+  float best = -3.4028234e38;
+  uint at = 0u;
+  if (j * 64u < p[0]) {
+    for (uint k = 0u; k < 16u; k++) {
+      vec4 v = LDF(bv, j * 16u + k);
+      uvec4 ix = LDU(bi, j * 16u + k);
+      for (uint c = 0u; c < 4u; c++) {
+        bool take = v[c] > best || (k == 0u && c == 0u);
+        best = take ? v[c] : best;
+        at = take ? ix[c] : at;
+      }
+    }
+  }
+  if (j < p[1]) {
+    bv2[j] = best;
+    bi2[j] = at;
+  }
+}

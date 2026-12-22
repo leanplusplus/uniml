@@ -1,0 +1,26 @@
+#version 450
+// First half of picking the largest logit. Thread j looks at logits j * 256 .. j * 256 + 255 and
+// writes the largest and where it is. 594 threads have work for 151936 logits: launch 10 groups
+// of 64. Threads past the end do nothing. Of equal values the lowest index wins.
+// Two tokens can be named that are never picked, whatever their logits. That is how the end
+// tokens are kept out when a fixed number of tokens is wanted. 0xffffffff names none.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };     // p[0]: how many logits, p[1] and p[2]: tokens never to pick
+layout(set = 0, binding = 1) readonly buffer L { float l[]; };    // in, the logits
+layout(set = 0, binding = 2) writeonly buffer BV { float bv[]; }; // out, the largest of each 256
+layout(set = 0, binding = 3) writeonly buffer BI { uint bi[]; };  // out, its index
+void main() {
+  uint j = gl_GlobalInvocationID.x;
+  uint lo = j * 256u, n = p[0], never0 = p[1], never1 = p[2];
+  if (lo < n) {
+    uint hi = min(lo + 256u, n);
+    float best = -3.4028234e38;       // the lowest float: any logit that may be picked beats it
+    uint at = lo;
+    for (uint k = lo; k < hi; k++) {
+      float v = l[k];
+      if (v > best && k != never0 && k != never1) { best = v; at = k; }
+    }
+    bv[j] = best;
+    bi[j] = at;
+  }
+}

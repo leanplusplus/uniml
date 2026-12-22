@@ -1,0 +1,19 @@
+#version 450
+// Batched SiLU-gated MLP activation: H[t, j] = silu(GATEUP[t, j]) * GATEUP[t, mlp + j], one thread per vec4.
+// Launch n * (mlp / 4) / 64 groups of 64 (mlp / 4 is 768 for 0.6B and 2432 for 4B, both multiples of 64).
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };            // p[0]: mlp / 4
+layout(set = 0, binding = 1) readonly buffer CTRL { uint ctrl[]; };      // ctrl[1]: n
+layout(set = 0, binding = 2) readonly buffer GATEUP { vec4 gateup[]; };  // in: [n, 2 * mlp]
+layout(set = 0, binding = 3) writeonly buffer H { vec4 h[]; };           // out: [n, mlp]
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint mlp4 = p[0];
+  if (idx >= ctrl[1] * mlp4) return;
+  uint t = idx / mlp4;
+  uint j = idx - t * mlp4;
+  uint gb = t * (mlp4 << 1);
+  vec4 g = gateup[gb + j];
+  vec4 u = gateup[gb + mlp4 + j];
+  h[idx] = (g / (vec4(1.0) + exp(-g))) * u;
+}

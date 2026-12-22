@@ -1,0 +1,3541 @@
+program pre_embed
+  compiled: glslangValidator -V pre_embed.comp
+  source: #version 450
+  source: // Batched token embedding for prefill (1 <= n <= 64).
+  source: // Writes X[t, i] = bf16_to_fp32(W_embed[tok[t] * hidden + i]) for t in 0..n-1, i in 0..hidden-1.
+  source: // Launch (n * hidden + 63) / 64 groups of 64 (exact: n * hidden / 64, since hidden is a multiple of 64).
+  source: layout(local_size_x = 64) in;
+  source: layout(set = 0, binding = 0) readonly buffer W { uint w[]; };      // flat weights file (embedding at word 0)
+  source: layout(set = 0, binding = 1) readonly buffer P { uint p[]; };      // p[0]: hidden size
+  source: layout(set = 0, binding = 2) readonly buffer CTRL { uint ctrl[]; }; // ctrl[0]: basePos, ctrl[1]: n
+  source: layout(set = 0, binding = 3) readonly buffer TOK { uint tok[]; };  // tok[0..n-1]: token ids
+  source: layout(set = 0, binding = 4) writeonly buffer X { float x[]; };    // out: [n, hidden]
+  source: void main() {
+  source:   uint idx = gl_GlobalInvocationID.x;
+  source:   uint hidden = p[0];
+  source:   uint n = ctrl[1];
+  source:   if (idx >= n * hidden) return;
+  source:   uint t = idx / hidden;
+  source:   uint i = idx - t * hidden;
+  source:   uint e = tok[t] * hidden + i;
+  source:   uint u = w[e >> 1];
+  source:   x[idx] = uintBitsToFloat((u >> ((e & 1u) * 16u)) << 16);
+  source: }
+  SM: 90
+  Local size: 64 1 1
+  Instruction count: 50
+  Num GPRs: 24
+  SLM size: 0
+  Shared size: 0
+  Control barriers: 0
+  Spills/fills mem: 0/0
+  words:   00007919 00000000 00002500 000e0200
+  words:   00017919 00000000 00002100 000e4200
+  words:   00027a02 00400400 00000f00 000fc200
+  words:   00037a02 00400500 00000f00 000fc600
+  words:   00047a02 00400800 00000f00 000fc200
+  words:   00057a02 00400900 00000f00 000fc400
+  words:   02027981 0000003f 0c1e8900 0004c800
+  words:   04037981 0000043f 0c1e8900 004e8200
+  words:   00007a10 00000000 07ffe0ff 001fcc00
+  words:   00007211 00000001 000e30ff 002fc800
+  words:   03017224 00000002 000e00ff 00cfcc00
+  words:   0000720c 00000001 03f01070 000fda00
+  words:   0000894d 00000000 03800000 000fc200
+  words:   00017306 00000002 00201000 000e0c00
+  words:   00017308 00000001 00001000 001e0c00
+  words:   01017820 4f7ffffe 004100ff 001fcc00
+  words:   00017305 00000001 0021d000 000e0c00
+  words:   02037224 00000001 000e00ff 001fcc00
+  words:   ff037210 80000003 07ffe0ff 000fcc00
+  words:   01047225 00000003 000e00ff 000fcc00
+  words:   01017210 00000005 07ffe0ff 000fcc00
+  words:   00047225 00000001 000e00ff 000fcc00
+  words:   05017224 00000002 000e00ff 000fcc00
+  words:   00017210 80000001 07ffe0ff 000fcc00
+  words:   0100720c 00000002 03f06070 000fce00
+  words:   01037210 80000002 07ffe0ff 000fcc00
+  words:   03017207 00000001 00000000 000fcc00
+  words:   0100720c 00000002 03f26070 000fd800
+  words:   ff017807 00000001 04000000 000fc200
+  words:   ff037807 00000001 04800000 000fcc00
+  words:   05017210 00000001 07ffe003 000fcc00
+  words:   01037819 00000002 00000cff 000fcc00
+  words:   03047a10 00400c00 07f1e0ff 000fda00
+  words:   ff057a10 00400d00 007fe4ff 000fcc00
+  words:   04037981 0000003f 0c1e8900 000e0c00
+  words:   03017210 80000001 07ffe0ff 001fcc00
+  words:   02017224 00000001 000e0000 000fcc00
+  words:   ff027819 00000001 00011e01 000fcc00
+  words:   02027819 00000002 00000cff 000fcc00
+  words:   02027a10 00400000 07f1e0ff 000fda00
+  words:   ff037a10 00400100 007fe4ff 000fcc00
+  words:   02027981 0000003f 0c1e8900 000e0200
+  words:   00007819 00000002 00000cff 000fca00
+  words:   01017819 00000004 00000cff 000fc200
+  words:   00047a10 00401000 07f1e0ff 000fcc00
+  words:   ff007219 00000001 00011e02 001fcc00
+  words:   00007819 00000010 00000cff 000fc200
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 00000000 0c10e93f 0001c400
+  words:   0000794d 00000000 03800000 001fc200
+  Branch registers: 0
+  reads from c[0x1]: 0x0 0x4 0x10 0x14 0x20 0x24 0x30 0x34 0x40 0x44 
+  reads from c[0x0]: 0x0 
+program pre_rms_scale
+  compiled: glslangValidator -V pre_rms_scale.comp
+  source: #version 450
+  source: // Per-token RMSNorm inverse scale for batched prefill (1 <= n <= 64).
+  source: // Thread t computes scale[t] = inversesqrt(mean(X[t, :]^2) + 1e-6) for t < n.
+  source: // Launch 1 group of 64.
+  source: layout(local_size_x = 64) in;
+  source: layout(set = 0, binding = 0) readonly buffer P { uint p[]; };         // p[0]: hidden / 4, p[1]: bits of 1.0 / hidden
+  source: layout(set = 0, binding = 1) readonly buffer CTRL { uint ctrl[]; };   // ctrl[1]: n
+  source: layout(set = 0, binding = 2) readonly buffer X { vec4 x[]; };         // in: [n, hidden]
+  source: layout(set = 0, binding = 3) writeonly buffer SCALE { float sc[]; };  // out: [64]
+  source: void main() {
+  source:   uint t = gl_LocalInvocationID.x;
+  source:   if (t >= ctrl[1]) return;
+  source:   uint n4 = p[0];
+  source:   uint base = t * n4;
+  source:   vec4 e = vec4(0.0);
+  source:   for (uint c = 0u; c < n4; c++) {
+  source:     vec4 v = x[base + c];
+  source:     e += v * v;
+  source:   }
+  source:   sc[t] = inversesqrt(((e.x + e.y) + (e.z + e.w)) * uintBitsToFloat(p[1]) + 1e-6);
+  source: }
+  SM: 90
+  Local size: 64 1 1
+  Instruction count: 38
+  Num GPRs: 24
+  SLM size: 0
+  Shared size: 0
+  Control barriers: 0
+  Spills/fills mem: 0/0
+  words:   00007919 00000000 00002100 000e0200
+  words:   00027a02 00400400 00000f00 000fc200
+  words:   00037a02 00400500 00000f00 000fcc00
+  words:   02017981 0000043f 0c1e8900 000e4c00
+  words:   0000720c 00000001 03f01070 003fda00
+  words:   0000894d 00000000 03800000 000fc200
+  words:   00027a02 00400000 00000f00 000fc200
+  words:   00037a02 00400100 00000f00 000fcc00
+  words:   02017981 0000003f 0c1e8900 000e0200
+  words:   00047202 000000ff 00000f00 000fc400
+  words:   00057202 000000ff 00000f00 000fc200
+  words:   00067202 000000ff 00000f00 000fc200
+  words:   00077202 000000ff 00000f00 000fc200
+  words:   00087202 000000ff 00000f00 000fc200
+  words:   0400720c 00000001 03f06070 001fda00
+  words:   002c8947 00000000 03800000 000fc200
+  words:   02017981 0000043f 0c1e8900 00004800
+  words:   05027221 00000006 00010000 001fc200
+  words:   07037221 00000008 00010000 000fcc00
+  words:   02027221 00000003 00010000 000fc800
+  words:   00007819 00000002 00000cff 000fc400
+  words:   02017423 358637bd 00010001 002fc800
+  words:   00027a10 00400c00 07f1e0ff 000fd800
+  words:   00007308 00000001 00001400 000e0200
+  words:   ff037a10 00400d00 007fe4ff 000fcc00
+  words:   02007986 00000000 0c10e93f 0011c400
+  words:   0000794d 00000000 03800000 001fc200
+  words:   00097224 00000001 000e0004 000fcc00
+  words:   09097819 00000004 00000cff 000fcc00
+  words:   090a7a10 00400800 07f1e0ff 000fda00
+  words:   ff0b7a10 00400900 007fe4ff 000fcc00
+  words:   0a0c7981 0000003f 0c1e8d00 000e0c00
+  words:   0c057223 0000000c 00010005 001fc200
+  words:   0d067223 0000000d 00010006 000fc200
+  words:   0e077223 0000000e 00010007 000fc200
+  words:   0f087223 0000000f 00010008 000fc200
+  words:   04047810 00000001 07ffe0ff 000fca00
+  words:   00a07947 fffffffc 0383ffff 000fc200
+  Branch registers: 0
+  reads from c[0x1]: 0x0 0x4 0x10 0x14 0x20 0x24 0x30 0x34 
+  reads from c[0x0]:
+program pre_rms_apply
+  compiled: glslangValidator -V pre_rms_apply.comp
+  source: #version 450
+  source: // Applies RMSNorm gains and per-token scale: XN[t, i] = X[t, i] * gain[i] * scale[t].
+  source: // One thread handles 4 elements (vec4). Launch n * (hidden / 4) / 64 groups of 64
+  source: // (hidden / 4 is 256 for 0.6B and 640 for 4B, both multiples of 64).
+  source: layout(local_size_x = 64) in;
+  source: layout(set = 0, binding = 0) readonly buffer W { uint w[]; };        // layer weights base (wLayer l)
+  source: layout(set = 0, binding = 1) readonly buffer P { uint p[]; };        // p[0]: gain word offset (even), p[1]: hidden / 4
+  source: layout(set = 0, binding = 2) readonly buffer CTRL { uint ctrl[]; };  // ctrl[1]: n
+  source: layout(set = 0, binding = 3) readonly buffer SCALE { float sc[]; };  // in: [64]
+  source: layout(set = 0, binding = 4) readonly buffer X { vec4 x[]; };        // in: [n, hidden]
+  source: layout(set = 0, binding = 5) writeonly buffer XN { vec4 xn[]; };     // out: [n, hidden]
+  source: void main() {
+  source:   uint idx = gl_GlobalInvocationID.x;
+  source:   uint n4 = p[1];
+  source:   uint n = ctrl[1];
+  source:   if (idx >= n * n4) return;
+  source:   uint t = idx / n4;
+  source:   uint c = idx - t * n4;
+  source:   uint goff = p[0] + (c << 1);
+  source:   uint u0 = w[goff];
+  source:   uint u1 = w[goff + 1u];
+  source:   vec4 gain = vec4(
+  source:     uintBitsToFloat(u0 << 16),
+  source:     uintBitsToFloat(u0 & 0xffff0000u),
+  source:     uintBitsToFloat(u1 << 16),
+  source:     uintBitsToFloat(u1 & 0xffff0000u)
+  source:   );
+  source:   xn[idx] = x[idx] * gain * sc[t];
+  source: }
+  SM: 90
+  Local size: 64 1 1
+  Instruction count: 69
+  Num GPRs: 24
+  SLM size: 0
+  Shared size: 0
+  Control barriers: 0
+  Spills/fills mem: 0/0
+  words:   00007919 00000000 00002500 000e0200
+  words:   00017919 00000000 00002100 000e4200
+  words:   00027a02 00400400 00000f00 000fc200
+  words:   00037a02 00400500 00000f00 000fc200
+  words:   00067a02 00400800 00000f00 000fc200
+  words:   00077a02 00400900 00000f00 000fca00
+  words:   02047981 0000043f 0c1e8900 000e8200
+  words:   06057981 0000043f 0c1e8900 000ec200
+  words:   00007a10 00000000 07ffe0ff 001fcc00
+  words:   00007211 00000001 000e30ff 002fc800
+  words:   05017224 00000004 000e00ff 00cfcc00
+  words:   0000720c 00000001 03f01070 000fda00
+  words:   0000894d 00000000 03800000 000fc200
+  words:   00017306 00000004 00201000 000e0c00
+  words:   00017308 00000001 00001000 001e0c00
+  words:   01017820 4f7ffffe 004100ff 001fcc00
+  words:   00017305 00000001 0021d000 000e0c00
+  words:   04057224 00000001 000e00ff 001fcc00
+  words:   ff057210 80000005 07ffe0ff 000fcc00
+  words:   01067225 00000005 000e00ff 000fcc00
+  words:   01017210 00000007 07ffe0ff 000fcc00
+  words:   00067225 00000001 000e00ff 000fcc00
+  words:   07017224 00000004 000e00ff 000fcc00
+  words:   00017210 80000001 07ffe0ff 000fcc00
+  words:   0100720c 00000004 03f06070 000fce00
+  words:   01057210 80000004 07ffe0ff 000fcc00
+  words:   05017207 00000001 00000000 000fcc00
+  words:   0100720c 00000004 03f26070 000fd000
+  words:   02017981 0000003f 0c1e8900 00004800
+  words:   ff027807 00000001 04000000 001fc200
+  words:   ff037807 00000001 04800000 000fcc00
+  words:   07027210 00000002 07ffe003 000fcc00
+  words:   02037224 00000004 000e00ff 000fcc00
+  words:   00037210 80000003 07ffe0ff 000fcc00
+  words:   03017210 00000003 07ffe001 002fcc00
+  words:   01037819 00000002 00000cff 000fc800
+  words:   01017811 00000004 000e10ff 000fc600
+  words:   03047a10 00400000 07f1e0ff 000fc200
+  words:   00007819 00000004 00000cff 000fc400
+  words:   01067a10 00400000 07f3e0ff 000fc800
+  words:   00087a10 00401000 07f5e0ff 000fc800
+  words:   02017819 00000002 00000cff 000fc400
+  words:   ff057a10 00400100 007fe4ff 000fc600
+  words:   ff077a10 00400100 00ffe4ff 000fc200
+  words:   01027a10 00400c00 07f1e0ff 000fc600
+  words:   ff097a10 00401100 017fe4ff 000fc200
+  words:   04017981 0000003f 0c1e8900 00004200
+  words:   06037981 0000003f 0c1e8900 0004c800
+  words:   08047981 0000003f 0c1e8d00 00508800
+  words:   ff097a10 00400d00 007fe4ff 001fcc00
+  words:   000b7202 00000009 00000f00 000fc200
+  words:   000a7202 00000002 00000f00 000fcc00
+  words:   0a027981 0000003f 0c1e8900 00010200
+  words:   01087819 00000010 00000cff 002fc400
+  words:   03097819 00000010 00000cff 008fc200
+  words:   000a7a10 00401400 07f1e0ff 001fc200
+  words:   01017812 0000ffff 078e30ff 000fc400
+  words:   03037812 0000ffff 078e30ff 000fc200
+  words:   04007220 00000008 004100ff 004fc600
+  words:   05017220 00000001 004100ff 000fc200
+  words:   06047220 00000009 004100ff 000fc200
+  words:   07037220 00000003 004100ff 000fc600
+  words:   000c7220 00000002 004100ff 010fc200
+  words:   010d7220 00000002 004100ff 000fc200
+  words:   040e7220 00000002 004100ff 000fc200
+  words:   030f7220 00000002 004100ff 000fc200
+  words:   ff0b7a10 00401500 007fe4ff 000fcc00
+  words:   0a007986 0000000c 0c10ed3f 0001c400
+  words:   0000794d 00000000 03800000 001fc200
+  Branch registers: 0
+  reads from c[0x1]: 0x0 0x4 0x10 0x14 0x20 0x24 0x30 0x34 0x40 0x44 0x50 0x54 
+  reads from c[0x0]: 0x0 
+program pre_gemm
+  compiled: glslangValidator -V -DTILE_T=16 pre_gemm.comp
+  source: #version 450
+  source: // Register-tiled BF16-weight x FP32-activation batched GEMM for prefill (1 <= n <= 64).
+  source: // Zero shared memory, zero local memory, zero barrier().
+  source: // Each thread computes 1 output row r across up to TILE_T (default 16) tokens in scalar registers.
+  source: // Group g maps to rb = g / nTiles, tt = g % nTiles, so adjacent groups reuse the same 32 weight rows in L2.
+  source: //
+  source: // Parameters:
+  source: //   p[0]: matrix offset in 32-bit words inside bound layer weights (must be a multiple of 4)
+  source: //   p[1]: output rows (multiple of 32)
+  source: //   p[2]: quads = K / 8 (each uvec4 holds 8 BF16 weights; each token row of XN is 2 * quads vec4s)
+  source: // Launch (rows / 32) * nTiles groups of 32, where nTiles = (n + TILE_T - 1) / TILE_T.
+  source: //
+  source: // Output Y is [n, rows] (row-major by token for coalesced writes and downstream reads).
+  source: #ifndef TILE_T
+  source: #define TILE_T 16
+  source: #endif
+  source: layout(local_size_x = 32) in;
+  source: layout(set = 0, binding = 0) readonly buffer W { uvec4 w[]; };       // layer weights base (wLayer l)
+  source: layout(set = 0, binding = 1) readonly buffer P { uint p[]; };        // p[0]: wOff (words), p[1]: rows, p[2]: K / 8
+  source: layout(set = 0, binding = 2) readonly buffer CTRL { uint ctrl[]; };  // ctrl[1]: n
+  source: layout(set = 0, binding = 3) readonly buffer XN { vec4 xn[]; };      // in: [n, K]
+  source: layout(set = 0, binding = 4) writeonly buffer Y { float y[]; };      // out: [n, rows]
+  source: 
+  source: float lo(uint u) { return uintBitsToFloat(u << 16); }
+  source: float hi(uint u) { return uintBitsToFloat(u & 0xffff0000u); }
+  source: 
+  source: #if TILE_T == 16
+  source: #define ACC_STEP(wf, xq) \
+  source:   { \
+  source:     uint p0_ = (xq); \
+  source:     vec4 v0 = xn[p0_]; vec4 v1 = xn[p0_ + xStride]; vec4 v2 = xn[p0_ + 2u * xStride]; vec4 v3 = xn[p0_ + 3u * xStride]; \
+  source:     a0 = fma(wf.x, v0.x, a0); a1 = fma(wf.x, v1.x, a1); a2 = fma(wf.x, v2.x, a2); a3 = fma(wf.x, v3.x, a3); \
+  source:     a0 = fma(wf.y, v0.y, a0); a1 = fma(wf.y, v1.y, a1); a2 = fma(wf.y, v2.y, a2); a3 = fma(wf.y, v3.y, a3); \
+  source:     a0 = fma(wf.z, v0.z, a0); a1 = fma(wf.z, v1.z, a1); a2 = fma(wf.z, v2.z, a2); a3 = fma(wf.z, v3.z, a3); \
+  source:     a0 = fma(wf.w, v0.w, a0); a1 = fma(wf.w, v1.w, a1); a2 = fma(wf.w, v2.w, a2); a3 = fma(wf.w, v3.w, a3); \
+  source:     p0_ += 4u * xStride; \
+  source:     v0 = xn[p0_]; v1 = xn[p0_ + xStride]; v2 = xn[p0_ + 2u * xStride]; v3 = xn[p0_ + 3u * xStride]; \
+  source:     a4 = fma(wf.x, v0.x, a4); a5 = fma(wf.x, v1.x, a5); a6 = fma(wf.x, v2.x, a6); a7 = fma(wf.x, v3.x, a7); \
+  source:     a4 = fma(wf.y, v0.y, a4); a5 = fma(wf.y, v1.y, a5); a6 = fma(wf.y, v2.y, a6); a7 = fma(wf.y, v3.y, a7); \
+  source:     a4 = fma(wf.z, v0.z, a4); a5 = fma(wf.z, v1.z, a5); a6 = fma(wf.z, v2.z, a6); a7 = fma(wf.z, v3.z, a7); \
+  source:     a4 = fma(wf.w, v0.w, a4); a5 = fma(wf.w, v1.w, a5); a6 = fma(wf.w, v2.w, a6); a7 = fma(wf.w, v3.w, a7); \
+  source:     p0_ += 4u * xStride; \
+  source:     v0 = xn[p0_]; v1 = xn[p0_ + xStride]; v2 = xn[p0_ + 2u * xStride]; v3 = xn[p0_ + 3u * xStride]; \
+  source:     a8  = fma(wf.x, v0.x, a8);  a9  = fma(wf.x, v1.x, a9);  a10 = fma(wf.x, v2.x, a10); a11 = fma(wf.x, v3.x, a11); \
+  source:     a8  = fma(wf.y, v0.y, a8);  a9  = fma(wf.y, v1.y, a9);  a10 = fma(wf.y, v2.y, a10); a11 = fma(wf.y, v3.y, a11); \
+  source:     a8  = fma(wf.z, v0.z, a8);  a9  = fma(wf.z, v1.z, a9);  a10 = fma(wf.z, v2.z, a10); a11 = fma(wf.z, v3.z, a11); \
+  source:     a8  = fma(wf.w, v0.w, a8);  a9  = fma(wf.w, v1.w, a9);  a10 = fma(wf.w, v2.w, a10); a11 = fma(wf.w, v3.w, a11); \
+  source:     p0_ += 4u * xStride; \
+  source:     v0 = xn[p0_]; v1 = xn[p0_ + xStride]; v2 = xn[p0_ + 2u * xStride]; v3 = xn[p0_ + 3u * xStride]; \
+  source:     a12 = fma(wf.x, v0.x, a12); a13 = fma(wf.x, v1.x, a13); a14 = fma(wf.x, v2.x, a14); a15 = fma(wf.x, v3.x, a15); \
+  source:     a12 = fma(wf.y, v0.y, a12); a13 = fma(wf.y, v1.y, a13); a14 = fma(wf.y, v2.y, a14); a15 = fma(wf.y, v3.y, a15); \
+  source:     a12 = fma(wf.z, v0.z, a12); a13 = fma(wf.z, v1.z, a13); a14 = fma(wf.z, v2.z, a14); a15 = fma(wf.z, v3.z, a15); \
+  source:     a12 = fma(wf.w, v0.w, a12); a13 = fma(wf.w, v1.w, a13); a14 = fma(wf.w, v2.w, a14); a15 = fma(wf.w, v3.w, a15); \
+  source:   }
+  source: 
+  source: void main() {
+  source:   uint n = ctrl[1];
+  source:   uint nTiles = (n + 15u) >> 4;
+  source:   uint g = gl_WorkGroupID.x;
+  source:   uint rb = g / nTiles;
+  source:   uint tt = g - rb * nTiles;
+  source:   uint rows = p[1];
+  source:   uint r = rb * 32u + gl_LocalInvocationID.x;
+  source:   if (r >= rows) return;
+  source:   uint tBase = tt << 4;
+  source:   uint rem = n - tBase;
+  source:   uint quads = p[2];
+  source:   uint xStride = quads << 1;
+  source:   uint qb = (p[0] >> 2) + r * quads;
+  source:   uint xb = tBase * xStride;
+  source: 
+  source:   float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  source:   float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+  source:   float a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0;
+  source:   float a12 = 0.0, a13 = 0.0, a14 = 0.0, a15 = 0.0;
+  source: 
+  source:   if (rem >= 16u) {
+  source:     uint q = 0u;
+  source:     for (; q + 1u < quads; q += 2u) {
+  source:       uvec4 u0 = w[qb + q];
+  source:       uvec4 u1 = w[qb + q + 1u];
+  source:       uint xq = xb + (q << 1);
+  source:       vec4 wf = vec4(lo(u0.x), hi(u0.x), lo(u0.y), hi(u0.y));
+  source:       ACC_STEP(wf, xq)
+  source:       wf = vec4(lo(u0.z), hi(u0.z), lo(u0.w), hi(u0.w));
+  source:       ACC_STEP(wf, xq + 1u)
+  source:       wf = vec4(lo(u1.x), hi(u1.x), lo(u1.y), hi(u1.y));
+  source:       ACC_STEP(wf, xq + 2u)
+  source:       wf = vec4(lo(u1.z), hi(u1.z), lo(u1.w), hi(u1.w));
+  source:       ACC_STEP(wf, xq + 3u)
+  source:     }
+  source:     if (q < quads) {
+  source:       uvec4 u0 = w[qb + q];
+  source:       uint xq = xb + (q << 1);
+  source:       vec4 wf = vec4(lo(u0.x), hi(u0.x), lo(u0.y), hi(u0.y));
+  source:       ACC_STEP(wf, xq)
+  source:       wf = vec4(lo(u0.z), hi(u0.z), lo(u0.w), hi(u0.w));
+  source:       ACC_STEP(wf, xq + 1u)
+  source:     }
+  source:     uint yb = tBase * rows + r;
+  source:     y[yb +  0u * rows] = a0;  y[yb +  1u * rows] = a1;  y[yb +  2u * rows] = a2;  y[yb +  3u * rows] = a3;
+  source:     y[yb +  4u * rows] = a4;  y[yb +  5u * rows] = a5;  y[yb +  6u * rows] = a6;  y[yb +  7u * rows] = a7;
+  source:     y[yb +  8u * rows] = a8;  y[yb +  9u * rows] = a9;  y[yb + 10u * rows] = a10; y[yb + 11u * rows] = a11;
+  source:     y[yb + 12u * rows] = a12; y[yb + 13u * rows] = a13; y[yb + 14u * rows] = a14; y[yb + 15u * rows] = a15;
+  source:   } else {
+  source:     for (uint q = 0u; q < quads; q++) {
+  source:       uvec4 u = w[qb + q];
+  source:       uint xq = xb + (q << 1);
+  source:       vec4 wf0 = vec4(lo(u.x), hi(u.x), lo(u.y), hi(u.y));
+  source:       vec4 wf1 = vec4(lo(u.z), hi(u.z), lo(u.w), hi(u.w));
+  source:       vec4 v0, v1;
+  source:       #define TAIL_ONE(k, acc) \
+  source:         if (uint(k) < rem) { \
+  source:           uint xp = xq + uint(k) * xStride; \
+  source:           v0 = xn[xp]; v1 = xn[xp + 1u]; \
+  source:           acc = fma(wf0.x, v0.x, acc); acc = fma(wf0.y, v0.y, acc); acc = fma(wf0.z, v0.z, acc); acc = fma(wf0.w, v0.w, acc); \
+  source:           acc = fma(wf1.x, v1.x, acc); acc = fma(wf1.y, v1.y, acc); acc = fma(wf1.z, v1.z, acc); acc = fma(wf1.w, v1.w, acc); \
+  source:         }
+  source:       TAIL_ONE(0, a0)   TAIL_ONE(1, a1)   TAIL_ONE(2, a2)   TAIL_ONE(3, a3)
+  source:       TAIL_ONE(4, a4)   TAIL_ONE(5, a5)   TAIL_ONE(6, a6)   TAIL_ONE(7, a7)
+  source:       TAIL_ONE(8, a8)   TAIL_ONE(9, a9)   TAIL_ONE(10, a10) TAIL_ONE(11, a11)
+  source:       TAIL_ONE(12, a12) TAIL_ONE(13, a13) TAIL_ONE(14, a14)
+  source:     }
+  source:     uint yb = tBase * rows + r;
+  source:     if ( 0u < rem) y[yb +  0u * rows] = a0;
+  source:     if ( 1u < rem) y[yb +  1u * rows] = a1;
+  source:     if ( 2u < rem) y[yb +  2u * rows] = a2;
+  source:     if ( 3u < rem) y[yb +  3u * rows] = a3;
+  source:     if ( 4u < rem) y[yb +  4u * rows] = a4;
+  source:     if ( 5u < rem) y[yb +  5u * rows] = a5;
+  source:     if ( 6u < rem) y[yb +  6u * rows] = a6;
+  source:     if ( 7u < rem) y[yb +  7u * rows] = a7;
+  source:     if ( 8u < rem) y[yb +  8u * rows] = a8;
+  source:     if ( 9u < rem) y[yb +  9u * rows] = a9;
+  source:     if (10u < rem) y[yb + 10u * rows] = a10;
+  source:     if (11u < rem) y[yb + 11u * rows] = a11;
+  source:     if (12u < rem) y[yb + 12u * rows] = a12;
+  source:     if (13u < rem) y[yb + 13u * rows] = a13;
+  source:     if (14u < rem) y[yb + 14u * rows] = a14;
+  source:   }
+  source: }
+  source: #elif TILE_T == 8
+  source: #define ACC_STEP(wf, xq) \
+  source:   { \
+  source:     uint p0_ = (xq); \
+  source:     vec4 v0 = xn[p0_]; vec4 v1 = xn[p0_ + xStride]; vec4 v2 = xn[p0_ + 2u * xStride]; vec4 v3 = xn[p0_ + 3u * xStride]; \
+  source:     a0 = fma(wf.x, v0.x, a0); a1 = fma(wf.x, v1.x, a1); a2 = fma(wf.x, v2.x, a2); a3 = fma(wf.x, v3.x, a3); \
+  source:     a0 = fma(wf.y, v0.y, a0); a1 = fma(wf.y, v1.y, a1); a2 = fma(wf.y, v2.y, a2); a3 = fma(wf.y, v3.y, a3); \
+  source:     a0 = fma(wf.z, v0.z, a0); a1 = fma(wf.z, v1.z, a1); a2 = fma(wf.z, v2.z, a2); a3 = fma(wf.z, v3.z, a3); \
+  source:     a0 = fma(wf.w, v0.w, a0); a1 = fma(wf.w, v1.w, a1); a2 = fma(wf.w, v2.w, a2); a3 = fma(wf.w, v3.w, a3); \
+  source:     p0_ += 4u * xStride; \
+  source:     v0 = xn[p0_]; v1 = xn[p0_ + xStride]; v2 = xn[p0_ + 2u * xStride]; v3 = xn[p0_ + 3u * xStride]; \
+  source:     a4 = fma(wf.x, v0.x, a4); a5 = fma(wf.x, v1.x, a5); a6 = fma(wf.x, v2.x, a6); a7 = fma(wf.x, v3.x, a7); \
+  source:     a4 = fma(wf.y, v0.y, a4); a5 = fma(wf.y, v1.y, a5); a6 = fma(wf.y, v2.y, a6); a7 = fma(wf.y, v3.y, a7); \
+  source:     a4 = fma(wf.z, v0.z, a4); a5 = fma(wf.z, v1.z, a5); a6 = fma(wf.z, v2.z, a6); a7 = fma(wf.z, v3.z, a7); \
+  source:     a4 = fma(wf.w, v0.w, a4); a5 = fma(wf.w, v1.w, a5); a6 = fma(wf.w, v2.w, a6); a7 = fma(wf.w, v3.w, a7); \
+  source:   }
+  source: 
+  source: void main() {
+  source:   uint n = ctrl[1];
+  source:   uint nTiles = (n + 7u) >> 3;
+  source:   uint g = gl_WorkGroupID.x;
+  source:   uint rb = g / nTiles;
+  source:   uint tt = g - rb * nTiles;
+  source:   uint rows = p[1];
+  source:   uint r = rb * 32u + gl_LocalInvocationID.x;
+  source:   if (r >= rows) return;
+  source:   uint tBase = tt << 3;
+  source:   uint rem = n - tBase;
+  source:   uint quads = p[2];
+  source:   uint xStride = quads << 1;
+  source:   uint qb = (p[0] >> 2) + r * quads;
+  source:   uint xb = tBase * xStride;
+  source: 
+  source:   float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  source:   float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+  source: 
+  source:   if (rem >= 8u) {
+  source:     uint q = 0u;
+  source:     for (; q + 1u < quads; q += 2u) {
+  source:       uvec4 u0 = w[qb + q];
+  source:       uvec4 u1 = w[qb + q + 1u];
+  source:       uint xq = xb + (q << 1);
+  source:       vec4 wf = vec4(lo(u0.x), hi(u0.x), lo(u0.y), hi(u0.y));
+  source:       ACC_STEP(wf, xq)
+  source:       wf = vec4(lo(u0.z), hi(u0.z), lo(u0.w), hi(u0.w));
+  source:       ACC_STEP(wf, xq + 1u)
+  source:       wf = vec4(lo(u1.x), hi(u1.x), lo(u1.y), hi(u1.y));
+  source:       ACC_STEP(wf, xq + 2u)
+  source:       wf = vec4(lo(u1.z), hi(u1.z), lo(u1.w), hi(u1.w));
+  source:       ACC_STEP(wf, xq + 3u)
+  source:     }
+  source:     if (q < quads) {
+  source:       uvec4 u0 = w[qb + q];
+  source:       uint xq = xb + (q << 1);
+  source:       vec4 wf = vec4(lo(u0.x), hi(u0.x), lo(u0.y), hi(u0.y));
+  source:       ACC_STEP(wf, xq)
+  source:       wf = vec4(lo(u0.z), hi(u0.z), lo(u0.w), hi(u0.w));
+  source:       ACC_STEP(wf, xq + 1u)
+  source:     }
+  source:     uint yb = tBase * rows + r;
+  source:     y[yb + 0u * rows] = a0; y[yb + 1u * rows] = a1; y[yb + 2u * rows] = a2; y[yb + 3u * rows] = a3;
+  source:     y[yb + 4u * rows] = a4; y[yb + 5u * rows] = a5; y[yb + 6u * rows] = a6; y[yb + 7u * rows] = a7;
+  source:   } else {
+  source:     for (uint q = 0u; q < quads; q++) {
+  source:       uvec4 u = w[qb + q];
+  source:       uint xq = xb + (q << 1);
+  source:       vec4 wf0 = vec4(lo(u.x), hi(u.x), lo(u.y), hi(u.y));
+  source:       vec4 wf1 = vec4(lo(u.z), hi(u.z), lo(u.w), hi(u.w));
+  source:       vec4 v0, v1;
+  source:       #define TAIL_ONE(k, acc) \
+  source:         if (uint(k) < rem) { \
+  source:           uint xp = xq + uint(k) * xStride; \
+  source:           v0 = xn[xp]; v1 = xn[xp + 1u]; \
+  source:           acc = fma(wf0.x, v0.x, acc); acc = fma(wf0.y, v0.y, acc); acc = fma(wf0.z, v0.z, acc); acc = fma(wf0.w, v0.w, acc); \
+  source:           acc = fma(wf1.x, v1.x, acc); acc = fma(wf1.y, v1.y, acc); acc = fma(wf1.z, v1.z, acc); acc = fma(wf1.w, v1.w, acc); \
+  source:         }
+  source:       TAIL_ONE(0, a0) TAIL_ONE(1, a1) TAIL_ONE(2, a2) TAIL_ONE(3, a3)
+  source:       TAIL_ONE(4, a4) TAIL_ONE(5, a5) TAIL_ONE(6, a6)
+  source:     }
+  source:     uint yb = tBase * rows + r;
+  source:     if (0u < rem) y[yb + 0u * rows] = a0;
+  source:     if (1u < rem) y[yb + 1u * rows] = a1;
+  source:     if (2u < rem) y[yb + 2u * rows] = a2;
+  source:     if (3u < rem) y[yb + 3u * rows] = a3;
+  source:     if (4u < rem) y[yb + 4u * rows] = a4;
+  source:     if (5u < rem) y[yb + 5u * rows] = a5;
+  source:     if (6u < rem) y[yb + 6u * rows] = a6;
+  source:   }
+  source: }
+  source: #else
+  source: #error "TILE_T must be 8 or 16"
+  source: #endif
+  SM: 90
+  Local size: 32 1 1
+  Instruction count: 1471
+  Num GPRs: 64
+  SLM size: 0
+  Shared size: 0
+  Control barriers: 0
+  Spills/fills mem: 0/0
+  words:   00007a02 00400800 00000f00 000fc200
+  words:   00017a02 00400900 00000f00 000fcc00
+  words:   00007981 0000043f 0c1e8900 000e0c00
+  words:   00017810 0000000f 07ffe0ff 001fcc00
+  words:   ff017819 00000004 00011e01 000fca00
+  words:   00027919 00000000 00002500 000e0200
+  words:   00037306 00000001 00201000 000e4c00
+  words:   00037308 00000003 00001000 002e4c00
+  words:   03037820 4f7ffffe 004100ff 002fcc00
+  words:   00037305 00000003 0021d000 000e4c00
+  words:   01047224 00000003 000e00ff 002fcc00
+  words:   ff047210 80000004 07ffe0ff 000fcc00
+  words:   03067225 00000004 000e00ff 000fca00
+  words:   02027a10 00000000 07ffe0ff 001fc200
+  words:   03037210 00000007 07ffe0ff 000fcc00
+  words:   02047225 00000003 000e00ff 000fcc00
+  words:   05037224 00000001 000e00ff 000fcc00
+  words:   02037210 80000003 07ffe0ff 000fcc00
+  words:   0300720c 00000001 03f06070 000fce00
+  words:   03047210 80000001 07ffe0ff 000fcc00
+  words:   04037207 00000003 00000000 000fcc00
+  words:   0300720c 00000001 03f26070 000fd800
+  words:   ff037807 00000001 04000000 000fc200
+  words:   ff047807 00000001 04800000 000fcc00
+  words:   05037210 00000003 07ffe004 000fc800
+  words:   00047a02 00400400 00000f00 000fc200
+  words:   00057a02 00400500 00000f00 000fcc00
+  words:   04067981 0000043f 0c1e8900 000e0200
+  words:   03017224 00000001 000e00ff 000fcc00
+  words:   02017210 80000001 07ffe0ff 000fc800
+  words:   00027919 00000000 00002100 000e4c00
+  words:   03027211 00000002 000e28ff 002fcc00
+  words:   0200720c 00000006 03f01070 001fda00
+  words:   0000894d 00000000 03800000 000fc200
+  words:   04037981 0000083f 0c1e8900 00004800
+  words:   04047981 0000003f 0c1e8900 001e0200
+  words:   01017819 00000004 00000cff 000fcc00
+  words:   00007210 80000001 07ffe0ff 000fca00
+  words:   ff047819 00000002 00011e04 001fc200
+  words:   0000780c 00000010 03f06070 000fcc00
+  words:   02047224 00000003 000e0004 002fc600
+  words:   03057819 00000001 00000cff 000fc200
+  words:   01027224 00000006 000e0002 000fc600
+  words:   00ac8947 0000003c 03800000 000fc200
+  words:   00007802 00000001 00000f00 000fc200
+  words:   00077202 000000ff 00000f00 000fc200
+  words:   00087202 000000ff 00000f00 000fc200
+  words:   00097202 000000ff 00000f00 000fc200
+  words:   000a7202 000000ff 00000f00 000fc200
+  words:   000b7202 000000ff 00000f00 000fc200
+  words:   000c7202 000000ff 00000f00 000fc200
+  words:   000d7202 000000ff 00000f00 000fc200
+  words:   000e7202 000000ff 00000f00 000fc200
+  words:   000f7202 000000ff 00000f00 000fc200
+  words:   00107202 000000ff 00000f00 000fc200
+  words:   00117202 000000ff 00000f00 000fc200
+  words:   00127202 000000ff 00000f00 000fc200
+  words:   00137202 000000ff 00000f00 000fc200
+  words:   00147202 000000ff 00000f00 000fc200
+  words:   00157202 000000ff 00000f00 000fc200
+  words:   00167202 000000ff 00000f00 000fc200
+  words:   00177202 000000ff 00000f00 000fc200
+  words:   0000720c 00000003 03f06070 000fda00
+  words:   00088947 00000018 03800000 000fc200
+  words:   0700720c 00000003 03f01070 000fda00
+  words:   00b08947 00000010 03800000 000fc200
+  words:   04007210 00000007 07ffe0ff 000fcc00
+  words:   00007819 00000004 00000cff 000fcc00
+  words:   00187a10 00400000 07f1e0ff 000fd600
+  words:   07007819 00000001 00000cff 000fc400
+  words:   ff197a10 00400100 007fe4ff 000fc800
+  words:   01007224 00000005 000e0000 000fc400
+  words:   181c7981 0000003f 0c1e8d00 00004800
+  words:   00187819 00000004 00000cff 001fcc00
+  words:   18187a10 00400c00 07f1e0ff 000fda00
+  words:   ff197a10 00400d00 007fe4ff 000fcc00
+  words:   18207981 0000003f 0c1e8d00 00008800
+  words:   03187210 00000003 07ffe000 001fcc00
+  words:   18197819 00000004 00000cff 000fcc00
+  words:   191a7a10 00400c00 07f1e0ff 000fda00
+  words:   ff1b7a10 00400d00 007fe4ff 000fc800
+  words:   03197211 00000000 000e10ff 000fc400
+  words:   1a247981 0000003f 0c1e8d00 0000c800
+  words:   191a7819 00000004 00000cff 001fcc00
+  words:   1a1a7a10 00400c00 07f1e0ff 000fda00
+  words:   ff1b7a10 00400d00 007fe4ff 000fcc00
+  words:   1a287981 0000003f 0c1e8d00 00010800
+  words:   031a7824 00000006 000e0000 001fcc00
+  words:   1a1b7819 00000004 00000cff 000fc200
+  words:   1c017819 00000010 00000cff 002fc200
+  words:   1c047812 0000ffff 078e30ff 000fc800
+  words:   1b1c7a10 00400c00 07f1e0ff 000fd000
+  words:   1d057819 00000010 00000cff 000fc200
+  words:   1d077812 0000ffff 078e30ff 000fc800
+  words:   ff1d7a10 00400d00 007fe4ff 000fcc00
+  words:   1c2c7981 0000003f 0c1e8d00 00004800
+  words:   031c7211 00000000 000e18ff 001fcc00
+  words:   1c1d7819 00000004 00000cff 000fc400
+  words:   01177223 00000020 00010017 004fc200
+  words:   01167223 00000024 00010016 008fc600
+  words:   1d207a10 00400c00 07f1e0ff 000fc600
+  words:   04167223 00000025 00010016 000fca00
+  words:   04177223 00000021 00010017 000fc200
+  words:   05167223 00000026 00010016 000fc400
+  words:   031d7210 00000003 07ffe01c 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   07167223 00000027 00010016 000fc400
+  words:   1d1d7819 00000004 00000cff 000fc400
+  words:   20247981 0000003f 0c1e8d00 00008200
+  words:   01157223 00000028 00010015 010fc600
+  words:   1d207a10 00400c00 07f1e0ff 001fc600
+  words:   04157223 00000029 00010015 000fcc00
+  words:   05157223 0000002a 00010015 000fc400
+  words:   031d7211 0000001c 000e10ff 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   07157223 0000002b 00010015 000fc400
+  words:   1d1d7819 00000004 00000cff 000fc400
+  words:   20287981 0000003f 0c1e8d00 0000c200
+  words:   01147223 0000002c 00010014 002fc600
+  words:   1d207a10 00400c00 07f1e0ff 001fc600
+  words:   04147223 0000002d 00010014 000fcc00
+  words:   05147223 0000002e 00010014 000fc400
+  words:   031d7824 00000006 000e001c 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   07147223 0000002f 00010014 000fc400
+  words:   1d1d7819 00000004 00000cff 000fc400
+  words:   202c7981 0000003f 0c1e8d00 00004800
+  words:   1d207a10 00400c00 07f1e0ff 001fd600
+  words:   031c7211 0000001c 000e18ff 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc800
+  words:   1c1d7819 00000004 00000cff 000fc400
+  words:   20307981 0000003f 0c1e8d00 00010200
+  words:   01137223 00000024 00010013 004fc600
+  words:   1d207a10 00400c00 07f1e0ff 001fc600
+  words:   04137223 00000025 00010013 000fcc00
+  words:   05137223 00000026 00010013 000fc400
+  words:   031d7210 00000003 07ffe01c 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   07137223 00000027 00010013 000fc400
+  words:   1d1d7819 00000004 00000cff 000fc400
+  words:   20247981 0000003f 0c1e8d00 00008200
+  words:   01127223 00000028 00010012 008fc600
+  words:   1d207a10 00400c00 07f1e0ff 001fc600
+  words:   04127223 00000029 00010012 000fcc00
+  words:   05127223 0000002a 00010012 000fc400
+  words:   031d7211 0000001c 000e10ff 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   07127223 0000002b 00010012 000fc400
+  words:   1d1d7819 00000004 00000cff 000fc400
+  words:   20287981 0000003f 0c1e8d00 0000c200
+  words:   01117223 0000002c 00010011 002fc600
+  words:   1d207a10 00400c00 07f1e0ff 001fc600
+  words:   04117223 0000002d 00010011 000fcc00
+  words:   05117223 0000002e 00010011 000fc400
+  words:   031d7824 00000006 000e001c 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   07117223 0000002f 00010011 000fc400
+  words:   1d1d7819 00000004 00000cff 000fc400
+  words:   202c7981 0000003f 0c1e8d00 00004200
+  words:   01107223 00000030 00010010 010fc600
+  words:   1d207a10 00400c00 07f1e0ff 001fc600
+  words:   04107223 00000031 00010010 000fcc00
+  words:   05107223 00000032 00010010 000fc400
+  words:   031c7211 0000001c 000e18ff 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   07107223 00000033 00010010 000fc400
+  words:   1c1d7819 00000004 00000cff 000fc400
+  words:   20307981 0000003f 0c1e8d00 00010200
+  words:   010f7223 00000024 0001000f 004fc600
+  words:   1d207a10 00400c00 07f1e0ff 001fc600
+  words:   040f7223 00000025 0001000f 000fcc00
+  words:   050f7223 00000026 0001000f 000fc400
+  words:   031d7210 00000003 07ffe01c 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   070f7223 00000027 0001000f 000fc400
+  words:   1d1d7819 00000004 00000cff 000fc400
+  words:   20247981 0000003f 0c1e8d00 00008200
+  words:   010e7223 00000028 0001000e 008fc600
+  words:   1d207a10 00400c00 07f1e0ff 001fc600
+  words:   040e7223 00000029 0001000e 000fcc00
+  words:   050e7223 0000002a 0001000e 000fc400
+  words:   031d7211 0000001c 000e10ff 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   070e7223 0000002b 0001000e 000fc400
+  words:   1d1d7819 00000004 00000cff 000fc400
+  words:   20287981 0000003f 0c1e8d00 0000c800
+  words:   1d207a10 00400c00 07f1e0ff 001fca00
+  words:   031c7824 00000006 000e001c 000fca00
+  words:   010d7223 0000002c 0001000d 002fc200
+  words:   1c1c7819 00000004 00000cff 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc600
+  words:   040d7223 0000002d 0001000d 000fc200
+  words:   1c1c7a10 00400c00 07f1e0ff 000fca00
+  words:   050d7223 0000002e 0001000d 000fc600
+  words:   05177223 00000022 00010017 000fc600
+  words:   070d7223 0000002f 0001000d 000fc400
+  words:   ff1d7a10 00400d00 007fe4ff 000fc200
+  words:   07177223 00000023 00010017 000fc200
+  words:   202c7981 0000003f 0c1e8d00 00004800
+  words:   1c207981 0000003f 0c1e8d00 00114200
+  words:   010c7223 00000030 0001000c 010fc200
+  words:   010b7223 00000024 0001000b 004fc200
+  words:   010a7223 00000028 0001000a 008fc200
+  words:   01097223 0000002c 00010009 002fc200
+  words:   001c7811 00000010 000e20ff 001fc600
+  words:   01017223 00000020 00010008 020fc600
+  words:   1c1c7a10 00400c00 07f1e0ff 000fc600
+  words:   04017223 00000021 00010001 000fcc00
+  words:   05017223 00000022 00010001 000fc800
+  words:   ff1d7a10 00400d00 007fe4ff 000fc400
+  words:   07017223 00000023 00010001 000fc400
+  words:   18187811 00000010 000e20ff 000fc400
+  words:   1c207981 0000003f 0c1e8d00 00004800
+  words:   181c7a10 00400c00 07f1e0ff 001fc200
+  words:   040c7223 00000031 0001000c 000fc200
+  words:   04087223 00000025 0001000b 000fc200
+  words:   040a7223 00000029 0001000a 000fc200
+  words:   04097223 0000002d 00010009 000fc800
+  words:   05047223 00000026 00010008 000fc600
+  words:   19187811 00000010 000e20ff 000fc200
+  words:   05087223 0000002a 0001000a 000fc200
+  words:   ff1d7a10 00400d00 007fe4ff 000fc200
+  words:   050c7223 00000032 0001000c 000fc200
+  words:   05097223 0000002e 00010009 000fc400
+  words:   18187a10 00400c00 07f1e0ff 000fc400
+  words:   07057223 0000002b 00010008 000fc400
+  words:   070c7223 00000033 0001000c 000fc200
+  words:   07047223 00000027 00010004 000fc200
+  words:   07087223 0000002f 00010009 000fc800
+  words:   1e077819 00000010 00000cff 000fc200
+  words:   1e097812 0000ffff 078e30ff 000fc200
+  words:   1f0a7819 00000010 00000cff 000fc200
+  words:   ff197a10 00400d00 007fe4ff 000fc200
+  words:   1f0b7812 0000ffff 078e30ff 000fc200
+  words:   1c247981 0000003f 0c1e8d00 00008800
+  words:   181c7981 0000003f 0c1e8d00 0010c800
+  words:   1a187811 00000010 000e20ff 001fcc00
+  words:   18187a10 00400c00 07f1e0ff 000fd600
+  words:   031b7819 00000003 00000cff 000fc400
+  words:   ff197a10 00400d00 007fe4ff 000fc800
+  words:   00007810 00000001 07ffe01b 000fc400
+  words:   18287981 0000003f 0c1e8d00 00010800
+  words:   00187819 00000004 00000cff 001fc600
+  words:   07157223 0000001c 00010015 008fc600
+  words:   18187a10 00400c00 07f1e0ff 000fc600
+  words:   09157223 0000001d 00010015 000fcc00
+  words:   0a157223 0000001e 00010015 000fc800
+  words:   ff197a10 00400d00 007fe4ff 000fc400
+  words:   0b157223 0000001f 00010015 000fc800
+  words:   181c7981 0000003f 0c1e8d00 0000c800
+  words:   03187210 00000003 07ffe000 001fcc00
+  words:   18187819 00000004 00000cff 000fc600
+  words:   07177223 00000020 00010017 002fc600
+  words:   18187a10 00400c00 07f1e0ff 000fc600
+  words:   09177223 00000021 00010017 000fcc00
+  words:   0a177223 00000022 00010017 000fc800
+  words:   ff197a10 00400d00 007fe4ff 000fc400
+  words:   0b177223 00000023 00010017 000fc800
+  words:   18207981 0000003f 0c1e8d00 00004800
+  words:   03187211 00000000 000e10ff 001fcc00
+  words:   18187819 00000004 00000cff 000fc600
+  words:   07167223 00000024 00010016 004fc600
+  words:   18187a10 00400c00 07f1e0ff 000fc600
+  words:   09167223 00000025 00010016 000fcc00
+  words:   0a167223 00000026 00010016 000fc800
+  words:   ff197a10 00400d00 007fe4ff 000fc400
+  words:   0b167223 00000027 00010016 000fc800
+  words:   18247981 0000003f 0c1e8d00 00008800
+  words:   03187824 00000006 000e0000 001fcc00
+  words:   18187819 00000004 00000cff 000fc600
+  words:   07147223 00000028 00010014 010fc600
+  words:   18187a10 00400c00 07f1e0ff 000fc600
+  words:   09147223 00000029 00010014 000fcc00
+  words:   0a147223 0000002a 00010014 000fc800
+  words:   ff197a10 00400d00 007fe4ff 000fc400
+  words:   0b147223 0000002b 00010014 000fc400
+  words:   03007211 00000000 000e18ff 000fc400
+  words:   18287981 0000003f 0c1e8d00 00010800
+  words:   00187819 00000004 00000cff 001fc600
+  words:   07137223 0000001c 00010013 008fc600
+  words:   18187a10 00400c00 07f1e0ff 000fc600
+  words:   09137223 0000001d 00010013 000fcc00
+  words:   0a137223 0000001e 00010013 000fc800
+  words:   ff197a10 00400d00 007fe4ff 000fc400
+  words:   0b137223 0000001f 00010013 000fc800
+  words:   181c7981 0000003f 0c1e8d00 0000c800
+  words:   03187210 00000003 07ffe000 001fcc00
+  words:   18187819 00000004 00000cff 000fc600
+  words:   07127223 00000020 00010012 002fc600
+  words:   18187a10 00400c00 07f1e0ff 000fc600
+  words:   09127223 00000021 00010012 000fcc00
+  words:   0a127223 00000022 00010012 000fc800
+  words:   ff197a10 00400d00 007fe4ff 000fc400
+  words:   0b127223 00000023 00010012 000fc800
+  words:   18207981 0000003f 0c1e8d00 00004800
+  words:   03187211 00000000 000e10ff 001fcc00
+  words:   18187819 00000004 00000cff 000fc600
+  words:   07117223 00000024 00010011 004fc600
+  words:   18187a10 00400c00 07f1e0ff 000fc600
+  words:   09117223 00000025 00010011 000fcc00
+  words:   0a117223 00000026 00010011 000fc800
+  words:   ff197a10 00400d00 007fe4ff 000fc400
+  words:   0b117223 00000027 00010011 000fc800
+  words:   18247981 0000003f 0c1e8d00 00008800
+  words:   03187824 00000006 000e0000 001fcc00
+  words:   18187819 00000004 00000cff 000fc600
+  words:   07107223 00000028 00010010 010fc600
+  words:   18187a10 00400c00 07f1e0ff 000fc600
+  words:   09107223 00000029 00010010 000fcc00
+  words:   0a107223 0000002a 00010010 000fc800
+  words:   ff197a10 00400d00 007fe4ff 000fc400
+  words:   0b107223 0000002b 00010010 000fc400
+  words:   03007211 00000000 000e18ff 000fc400
+  words:   18287981 0000003f 0c1e8d00 00010800
+  words:   00187819 00000004 00000cff 001fc600
+  words:   070f7223 0000001c 0001000f 008fc600
+  words:   18187a10 00400c00 07f1e0ff 000fc600
+  words:   090f7223 0000001d 0001000f 000fcc00
+  words:   0a0f7223 0000001e 0001000f 000fc800
+  words:   ff197a10 00400d00 007fe4ff 000fc400
+  words:   0b0f7223 0000001f 0001000f 000fc800
+  words:   181c7981 0000003f 0c1e8d00 0000c800
+  words:   03187210 00000003 07ffe000 001fcc00
+  words:   18187819 00000004 00000cff 000fc600
+  words:   070e7223 00000020 0001000e 002fc600
+  words:   18187a10 00400c00 07f1e0ff 000fc600
+  words:   090e7223 00000021 0001000e 000fcc00
+  words:   0a0e7223 00000022 0001000e 000fc800
+  words:   ff197a10 00400d00 007fe4ff 000fc400
+  words:   0b0e7223 00000023 0001000e 000fc800
+  words:   18207981 0000003f 0c1e8d00 00004800
+  words:   03187211 00000000 000e10ff 001fcc00
+  words:   18187819 00000004 00000cff 000fc600
+  words:   070d7223 00000024 0001000d 004fc600
+  words:   18187a10 00400c00 07f1e0ff 000fc600
+  words:   090d7223 00000025 0001000d 000fcc00
+  words:   0a0d7223 00000026 0001000d 000fc400
+  words:   03007824 00000006 000e0000 000fc400
+  words:   ff197a10 00400d00 007fe4ff 000fc400
+  words:   0b0d7223 00000027 0001000d 000fc400
+  words:   00007819 00000004 00000cff 000fc400
+  words:   18247981 0000003f 0c1e8d00 00008200
+  words:   070c7223 00000028 0001000c 010fc600
+  words:   00187a10 00400c00 07f1e0ff 001fc600
+  words:   090c7223 00000029 0001000c 000fcc00
+  words:   0a0c7223 0000002a 0001000c 000fc800
+  words:   ff197a10 00400d00 007fe4ff 000fc400
+  words:   0b0c7223 0000002b 0001000c 000fc800
+  words:   18287981 0000003f 0c1e8d00 000e0200
+  words:   07007223 0000001c 00010004 008fc600
+  words:   07037223 00000020 00010005 002fc200
+  words:   07047223 00000024 00010008 004fc400
+  words:   07017223 00000028 00010001 001fc600
+  words:   09037223 00000021 00010003 000fc200
+  words:   09047223 00000025 00010004 000fc200
+  words:   09007223 0000001d 00010000 000fc200
+  words:   09017223 00000029 00010001 000fc600
+  words:   0a037223 00000022 00010003 000fc200
+  words:   0a047223 00000026 00010004 000fc200
+  words:   0a007223 0000001e 00010000 000fc200
+  words:   0a017223 0000002a 00010001 000fc800
+  words:   0b0a7223 00000023 00010003 000fc200
+  words:   0b007223 0000001f 00010000 000fc200
+  words:   0b097223 00000027 00010004 000fc200
+  words:   0b087223 0000002b 00010001 000fc800
+  words:   000b7202 00000000 00000f00 000fc800
+  words:   02007819 00000002 00000cff 000fc800
+  words:   02017210 00000006 07ffe0ff 000fc400
+  words:   00047a10 00401000 07f1e0ff 000fc800
+  words:   01007819 00000002 00000cff 000fc800
+  words:   06017210 00000006 07ffe002 000fc400
+  words:   00187a10 00401000 07f3e0ff 000fc400
+  words:   06037824 00000003 000e0002 000fc400
+  words:   01007819 00000002 00000cff 000fc400
+  words:   ff057a10 00401100 007fe4ff 000fc400
+  words:   03017819 00000002 00000cff 000fc400
+  words:   001a7a10 00401000 07f1e0ff 000fc800
+  words:   01007a10 00401000 07f5e0ff 000fc200
+  words:   ff1d7a10 00401100 00ffe4ff 000fc400
+  words:   04007986 00000017 0c10e93f 0001c200
+  words:   06017211 00000002 000e10ff 000fc200
+  words:   06037824 00000005 000e0002 000fc400
+  words:   00057202 0000001d 00000f00 001fc200
+  words:   00047202 00000018 00000f00 000fc400
+  words:   01017819 00000002 00000cff 000fc200
+  words:   03037819 00000002 00000cff 000fc200
+  words:   ff1f7a10 00401100 007fe4ff 000fc400
+  words:   04007986 00000016 0c10e93f 0001c400
+  words:   01207a10 00401000 07f1e0ff 000fc200
+  words:   03227a10 00401000 07f3e0ff 000fc200
+  words:   00057202 0000001f 00000f00 001fc200
+  words:   00047202 0000001a 00000f00 000fc200
+  words:   ff017a10 00401100 017fe4ff 000fc200
+  words:   06077824 00000006 000e0002 000fc200
+  words:   06197824 00000007 000e0002 000fc400
+  words:   06037824 00000009 000e0002 000fc200
+  words:   04007986 00000015 0c10e93f 0001c200
+  words:   00007986 00000014 0c10e93f 0003c200
+  words:   07077819 00000002 00000cff 000fc200
+  words:   19197819 00000002 00000cff 000fc200
+  words:   061b7211 00000002 000e18ff 000fc200
+  words:   03007819 00000002 00000cff 002fc200
+  words:   ff217a10 00401100 007fe4ff 000fc200
+  words:   06017824 0000000a 000e0002 000fc200
+  words:   07247a10 00401000 07f7e0ff 000fc200
+  words:   19267a10 00401000 07f9e0ff 000fc200
+  words:   1b1b7819 00000002 00000cff 000fc200
+  words:   00007a10 00401000 07f1e0ff 000fc200
+  words:   ff237a10 00401100 00ffe4ff 000fc200
+  words:   06047824 0000000c 000e0002 001fc200
+  words:   01017819 00000002 00000cff 000fc200
+  words:   06037824 0000000b 000e0002 000fc200
+  words:   1b287a10 00401000 07fbe0ff 000fc200
+  words:   06057824 0000000d 000e0002 000fc200
+  words:   06077824 0000000e 000e0002 000fc200
+  words:   04047819 00000002 00000cff 000fc200
+  words:   01147a10 00401000 07f3e0ff 000fc200
+  words:   ff257a10 00401100 01ffe4ff 000fc200
+  words:   06027824 0000000f 000e0002 000fc200
+  words:   ff277a10 00401100 027fe4ff 000fc200
+  words:   03037819 00000002 00000cff 000fc200
+  words:   04187a10 00401000 07f7e0ff 000fc200
+  words:   05057819 00000002 00000cff 000fc200
+  words:   07067819 00000002 00000cff 000fc200
+  words:   02027819 00000002 00000cff 000fc200
+  words:   ff297a10 00401100 02ffe4ff 000fc200
+  words:   03167a10 00401000 07f5e0ff 000fc400
+  words:   05047a10 00401000 07f9e0ff 000fc200
+  words:   06067a10 00401000 07fbe0ff 000fc200
+  words:   02027a10 00401000 07fde0ff 000fc200
+  words:   ff017a10 00401100 007fe4ff 000fc200
+  words:   20007986 00000013 0c10e93f 0001c200
+  words:   22007986 00000012 0c10e93f 0003c200
+  words:   24007986 00000011 0c10e93f 0005c200
+  words:   26007986 00000010 0c10e93f 0007c200
+  words:   28007986 0000000f 0c10e93f 0009c200
+  words:   00007986 0000000e 0c10e93f 000bc200
+  words:   ff157a10 00401100 00ffe4ff 000fc200
+  words:   ff177a10 00401100 017fe4ff 000fc200
+  words:   ff197a10 00401100 01ffe4ff 000fc200
+  words:   ff057a10 00401100 027fe4ff 000fc200
+  words:   ff077a10 00401100 02ffe4ff 000fc200
+  words:   ff037a10 00401100 037fe4ff 000fc200
+  words:   14007986 0000000d 0c10e93f 0011c200
+  words:   16007986 0000000c 0c10e93f 0023c200
+  words:   18007986 0000000b 0c10e93f 0045c200
+  words:   04007986 0000000a 0c10e93f 0087c200
+  words:   06007986 00000009 0c10e93f 0109c200
+  words:   02007986 00000008 0c10e93f 020bc400
+  words:   0000794d 00000000 03800000 03ffc200
+  words:   04007210 00000007 07ffe0ff 000fcc00
+  words:   00187819 00000004 00000cff 000fcc00
+  words:   18187a10 00400000 07f1e0ff 000fda00
+  words:   ff197a10 00400100 007fe4ff 000fcc00
+  words:   181c7981 0000003f 0c1e8d00 00004200
+  words:   00007811 00000010 000e20ff 000fcc00
+  words:   00187a10 00400000 07f1e0ff 001fda00
+  words:   ff197a10 00400100 007fe4ff 000fc600
+  words:   07007819 00000001 00000cff 000fc600
+  words:   18207981 0000003f 0c1e8d00 00008600
+  words:   01007224 00000005 000e0000 000fc200
+  words:   1c187819 00000010 00000cff 003fc200
+  words:   1c197812 0000ffff 078e30ff 000fc800
+  words:   001c7819 00000004 00000cff 000fcc00
+  words:   1c1c7a10 00400c00 07f1e0ff 000fd000
+  words:   1d1a7819 00000010 00000cff 000fc200
+  words:   1d1b7812 0000ffff 078e30ff 000fc800
+  words:   ff1d7a10 00400d00 007fe4ff 000fcc00
+  words:   1c247981 0000003f 0c1e8d00 00004800
+  words:   031c7210 00000003 07ffe000 001fcc00
+  words:   1c1d7819 00000004 00000cff 000fcc00
+  words:   1d287a10 00400c00 07f1e0ff 000fda00
+  words:   ff297a10 00400d00 007fe4ff 000fc800
+  words:   031d7211 00000000 000e10ff 000fc400
+  words:   282c7981 0000003f 0c1e8d00 0000c800
+  words:   1d287819 00000004 00000cff 001fcc00
+  words:   28287a10 00400c00 07f1e0ff 000fda00
+  words:   ff297a10 00400d00 007fe4ff 000fcc00
+  words:   28307981 0000003f 0c1e8d00 00010800
+  words:   03287824 00000006 000e0000 001fcc00
+  words:   28297819 00000004 00000cff 000fc200
+  words:   18177223 00000024 00010017 002fca00
+  words:   292a7a10 00400c00 07f1e0ff 000fc200
+  words:   19177223 00000025 00010017 000fc800
+  words:   03257211 00000000 000e18ff 000fc400
+  words:   1a177223 00000026 00010017 000fc800
+  words:   25267819 00000004 00000cff 000fc200
+  words:   18167223 0000002c 00010016 008fc200
+  words:   ff2b7a10 00400d00 007fe4ff 000fc800
+  words:   26267a10 00400c00 07f1e0ff 000fc400
+  words:   19167223 0000002d 00010016 000fcc00
+  words:   1a167223 0000002e 00010016 000fc200
+  words:   1b177223 00000027 00010017 000fc800
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b167223 0000002f 00010016 000fc600
+  words:   2a347981 0000003f 0c1e8d00 000e0200
+  words:   262c7981 0000003f 0c1e8d00 0002c800
+  words:   03267210 00000003 07ffe025 002fcc00
+  words:   26267819 00000004 00000cff 000fc600
+  words:   18157223 00000030 00010015 010fc600
+  words:   26267a10 00400c00 07f1e0ff 000fc600
+  words:   19157223 00000031 00010015 000fcc00
+  words:   1a157223 00000032 00010015 000fc800
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b157223 00000033 00010015 000fc800
+  words:   26307981 0000003f 0c1e8d00 00030800
+  words:   03267211 00000025 000e10ff 002fcc00
+  words:   26267819 00000004 00000cff 000fc600
+  words:   18147223 00000034 00010014 001fc600
+  words:   26267a10 00400c00 07f1e0ff 000fc600
+  words:   19147223 00000035 00010014 000fcc00
+  words:   1a147223 00000036 00010014 000fc800
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b147223 00000037 00010014 000fc800
+  words:   26347981 0000003f 0c1e8d00 00004800
+  words:   03267824 00000006 000e0025 001fcc00
+  words:   26267819 00000004 00000cff 000fcc00
+  words:   26267a10 00400c00 07f1e0ff 000fda00
+  words:   ff277a10 00400d00 007fe4ff 000fc800
+  words:   03257211 00000025 000e18ff 000fc400
+  words:   26387981 0000003f 0c1e8d00 00014800
+  words:   25267819 00000004 00000cff 001fc600
+  words:   18137223 0000002c 00010013 008fc600
+  words:   26267a10 00400c00 07f1e0ff 000fc600
+  words:   19137223 0000002d 00010013 000fcc00
+  words:   1a137223 0000002e 00010013 000fc800
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b137223 0000002f 00010013 000fc800
+  words:   262c7981 0000003f 0c1e8d00 0000c800
+  words:   03267210 00000003 07ffe025 001fcc00
+  words:   26267819 00000004 00000cff 000fc600
+  words:   18127223 00000030 00010012 010fc600
+  words:   26267a10 00400c00 07f1e0ff 000fc600
+  words:   19127223 00000031 00010012 000fcc00
+  words:   1a127223 00000032 00010012 000fc800
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b127223 00000033 00010012 000fc800
+  words:   26307981 0000003f 0c1e8d00 00010800
+  words:   03267211 00000025 000e10ff 001fcc00
+  words:   26267819 00000004 00000cff 000fc600
+  words:   18117223 00000034 00010011 002fc600
+  words:   26267a10 00400c00 07f1e0ff 000fc600
+  words:   19117223 00000035 00010011 000fcc00
+  words:   1a117223 00000036 00010011 000fc800
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b117223 00000037 00010011 000fc800
+  words:   26347981 0000003f 0c1e8d00 00004800
+  words:   03267824 00000006 000e0025 001fcc00
+  words:   26267819 00000004 00000cff 000fc600
+  words:   18107223 00000038 00010010 020fc600
+  words:   26267a10 00400c00 07f1e0ff 000fc600
+  words:   19107223 00000039 00010010 000fcc00
+  words:   1a107223 0000003a 00010010 000fc800
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b107223 0000003b 00010010 000fc400
+  words:   03257211 00000025 000e18ff 000fc400
+  words:   26387981 0000003f 0c1e8d00 00014800
+  words:   25267819 00000004 00000cff 001fc600
+  words:   180f7223 0000002c 0001000f 008fc600
+  words:   26267a10 00400c00 07f1e0ff 000fc600
+  words:   190f7223 0000002d 0001000f 000fcc00
+  words:   1a0f7223 0000002e 0001000f 000fc800
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b0f7223 0000002f 0001000f 000fc800
+  words:   262c7981 0000003f 0c1e8d00 0000c800
+  words:   03267210 00000003 07ffe025 001fcc00
+  words:   26267819 00000004 00000cff 000fc600
+  words:   180e7223 00000030 0001000e 010fc600
+  words:   26267a10 00400c00 07f1e0ff 000fc600
+  words:   190e7223 00000031 0001000e 000fcc00
+  words:   1a0e7223 00000032 0001000e 000fc800
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b0e7223 00000033 0001000e 000fc800
+  words:   26307981 0000003f 0c1e8d00 00010800
+  words:   03267211 00000025 000e10ff 001fcc00
+  words:   26267819 00000004 00000cff 000fc600
+  words:   180d7223 00000034 0001000d 002fc600
+  words:   26267a10 00400c00 07f1e0ff 000fc600
+  words:   190d7223 00000035 0001000d 000fcc00
+  words:   1a0d7223 00000036 0001000d 000fc400
+  words:   03257824 00000006 000e0025 000fc400
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b0d7223 00000037 0001000d 000fc400
+  words:   25257819 00000004 00000cff 000fc400
+  words:   26347981 0000003f 0c1e8d00 00004200
+  words:   180c7223 00000038 0001000c 020fc600
+  words:   25267a10 00400c00 07f1e0ff 001fc600
+  words:   190c7223 00000039 0001000c 000fcc00
+  words:   1a0c7223 0000003a 0001000c 000fc800
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b0c7223 0000003b 0001000c 000fc800
+  words:   26387981 0000003f 0c1e8d00 000e0600
+  words:   180b7223 0000002c 0001000b 008fc200
+  words:   180a7223 00000030 0001000a 010fc200
+  words:   18097223 00000034 00010009 002fc200
+  words:   18087223 00000038 00010008 001fc600
+  words:   190b7223 0000002d 0001000b 000fc200
+  words:   190a7223 00000031 0001000a 000fc200
+  words:   19097223 00000035 00010009 000fc200
+  words:   19087223 00000039 00010008 000fc600
+  words:   1e187819 00000010 00000cff 000fc200
+  words:   1e197812 0000ffff 078e30ff 000fc800
+  words:   001e7811 00000010 000e20ff 000fc400
+  words:   1a0b7223 0000002e 0001000b 000fc200
+  words:   1a0a7223 00000032 0001000a 000fc200
+  words:   1a097223 00000036 00010009 000fc200
+  words:   1a087223 0000003a 00010008 000fc200
+  words:   1e1e7a10 00400c00 07f1e0ff 000fc400
+  words:   1b0b7223 0000002f 0001000b 000fc200
+  words:   1b0a7223 00000033 0001000a 000fc200
+  words:   1b097223 00000037 00010009 000fc200
+  words:   1b087223 0000003b 00010008 000fc600
+  words:   1f1a7819 00000010 00000cff 000fc200
+  words:   1f1b7812 0000ffff 078e30ff 000fc800
+  words:   ff1f7a10 00400d00 007fe4ff 000fcc00
+  words:   1e2c7981 0000003f 0c1e8d00 00004800
+  words:   1c1e7811 00000010 000e20ff 001fcc00
+  words:   1e1e7a10 00400c00 07f1e0ff 000fda00
+  words:   ff1f7a10 00400d00 007fe4ff 000fcc00
+  words:   1e307981 0000003f 0c1e8d00 0000c800
+  words:   1d1e7811 00000010 000e20ff 001fcc00
+  words:   1e1e7a10 00400c00 07f1e0ff 000fda00
+  words:   ff1f7a10 00400d00 007fe4ff 000fcc00
+  words:   1e347981 0000003f 0c1e8d00 00010800
+  words:   281e7811 00000010 000e20ff 001fcc00
+  words:   1e1e7a10 00400c00 07f1e0ff 000fda00
+  words:   ff1f7a10 00400d00 007fe4ff 000fc800
+  words:   03247819 00000003 00000cff 000fc400
+  words:   1e387981 0000003f 0c1e8d00 00014800
+  words:   001e7810 00000001 07ffe024 001fcc00
+  words:   1e1f7819 00000004 00000cff 000fc600
+  words:   18177223 0000002c 00010017 002fc600
+  words:   1f267a10 00400c00 07f1e0ff 000fc600
+  words:   19177223 0000002d 00010017 000fcc00
+  words:   1a177223 0000002e 00010017 000fc400
+  words:   031f7210 00000003 07ffe01e 000fc400
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b177223 0000002f 00010017 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   262c7981 0000003f 0c1e8d00 00004200
+  words:   18167223 00000030 00010016 008fc600
+  words:   1f267a10 00400c00 07f1e0ff 001fc600
+  words:   19167223 00000031 00010016 000fcc00
+  words:   1a167223 00000032 00010016 000fc400
+  words:   031f7211 0000001e 000e10ff 000fc400
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b167223 00000033 00010016 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   26307981 0000003f 0c1e8d00 0000c200
+  words:   18157223 00000034 00010015 010fc600
+  words:   1f267a10 00400c00 07f1e0ff 001fc600
+  words:   19157223 00000035 00010015 000fcc00
+  words:   1a157223 00000036 00010015 000fc400
+  words:   031f7824 00000006 000e001e 000fc400
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b157223 00000037 00010015 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   26347981 0000003f 0c1e8d00 00010200
+  words:   18147223 00000038 00010014 020fc600
+  words:   1f267a10 00400c00 07f1e0ff 001fc600
+  words:   19147223 00000039 00010014 000fcc00
+  words:   1a147223 0000003a 00010014 000fc400
+  words:   031e7211 0000001e 000e18ff 000fc400
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b147223 0000003b 00010014 000fc400
+  words:   1e1f7819 00000004 00000cff 000fc400
+  words:   26387981 0000003f 0c1e8d00 00014200
+  words:   18137223 0000002c 00010013 002fc600
+  words:   1f267a10 00400c00 07f1e0ff 001fc600
+  words:   19137223 0000002d 00010013 000fcc00
+  words:   1a137223 0000002e 00010013 000fc400
+  words:   031f7210 00000003 07ffe01e 000fc400
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b137223 0000002f 00010013 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   262c7981 0000003f 0c1e8d00 00004200
+  words:   18127223 00000030 00010012 008fc600
+  words:   1f267a10 00400c00 07f1e0ff 001fc600
+  words:   19127223 00000031 00010012 000fcc00
+  words:   1a127223 00000032 00010012 000fc400
+  words:   031f7211 0000001e 000e10ff 000fc400
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b127223 00000033 00010012 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   26307981 0000003f 0c1e8d00 0000c200
+  words:   18117223 00000034 00010011 010fc600
+  words:   1f267a10 00400c00 07f1e0ff 001fc600
+  words:   19117223 00000035 00010011 000fcc00
+  words:   1a117223 00000036 00010011 000fc400
+  words:   031f7824 00000006 000e001e 000fc400
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b117223 00000037 00010011 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   26347981 0000003f 0c1e8d00 00010200
+  words:   18107223 00000038 00010010 020fc600
+  words:   1f267a10 00400c00 07f1e0ff 001fc600
+  words:   19107223 00000039 00010010 000fcc00
+  words:   1a107223 0000003a 00010010 000fc400
+  words:   031e7211 0000001e 000e18ff 000fc400
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b107223 0000003b 00010010 000fc400
+  words:   1e1f7819 00000004 00000cff 000fc400
+  words:   26387981 0000003f 0c1e8d00 00014200
+  words:   180f7223 0000002c 0001000f 002fc600
+  words:   1f267a10 00400c00 07f1e0ff 001fc600
+  words:   190f7223 0000002d 0001000f 000fcc00
+  words:   1a0f7223 0000002e 0001000f 000fc400
+  words:   031f7210 00000003 07ffe01e 000fc400
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b0f7223 0000002f 0001000f 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   262c7981 0000003f 0c1e8d00 00004200
+  words:   180e7223 00000030 0001000e 008fc600
+  words:   1f267a10 00400c00 07f1e0ff 001fc600
+  words:   190e7223 00000031 0001000e 000fcc00
+  words:   1a0e7223 00000032 0001000e 000fc400
+  words:   031f7211 0000001e 000e10ff 000fc400
+  words:   ff277a10 00400d00 007fe4ff 000fc400
+  words:   1b0e7223 00000033 0001000e 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   26307981 0000003f 0c1e8d00 0000c800
+  words:   1f267a10 00400c00 07f1e0ff 001fca00
+  words:   031e7824 00000006 000e001e 000fcc00
+  words:   1e1e7819 00000004 00000cff 000fc200
+  words:   180d7223 00000034 0001000d 010fc200
+  words:   ff277a10 00400d00 007fe4ff 000fc200
+  words:   180c7223 00000038 0001000c 020fc600
+  words:   1e1e7a10 00400c00 07f1e0ff 000fc400
+  words:   190d7223 00000035 0001000d 000fc200
+  words:   190c7223 00000039 0001000c 000fca00
+  words:   1a0d7223 00000036 0001000d 000fc200
+  words:   1a0c7223 0000003a 0001000c 000fc800
+  words:   ff1f7a10 00400d00 007fe4ff 000fc200
+  words:   1b0d7223 00000037 0001000d 000fc200
+  words:   1b0c7223 0000003b 0001000c 000fc600
+  words:   26347981 0000003f 0c1e8d00 000e0200
+  words:   1e387981 0000003f 0c1e8d00 00094800
+  words:   001e7811 00000020 000e20ff 010fc600
+  words:   180b7223 0000002c 0001000b 002fc600
+  words:   1e1e7a10 00400c00 07f1e0ff 000fc600
+  words:   190b7223 0000002d 0001000b 000fcc00
+  words:   1a0b7223 0000002e 0001000b 000fc800
+  words:   ff1f7a10 00400d00 007fe4ff 000fc400
+  words:   1b0b7223 0000002f 0001000b 000fc800
+  words:   1e2c7981 0000003f 0c1e8d00 00030800
+  words:   1c1e7811 00000020 000e20ff 002fc600
+  words:   180a7223 00000030 0001000a 008fc600
+  words:   1e1e7a10 00400c00 07f1e0ff 000fc600
+  words:   190a7223 00000031 0001000a 000fcc00
+  words:   1a0a7223 00000032 0001000a 000fc800
+  words:   ff1f7a10 00400d00 007fe4ff 000fc400
+  words:   1b0a7223 00000033 0001000a 000fc800
+  words:   1e307981 0000003f 0c1e8d00 0002c800
+  words:   1d1e7811 00000020 000e20ff 002fc600
+  words:   18097223 00000034 00010009 001fc600
+  words:   1e1e7a10 00400c00 07f1e0ff 000fc600
+  words:   19097223 00000035 00010009 000fcc00
+  words:   1a097223 00000036 00010009 000fc800
+  words:   ff1f7a10 00400d00 007fe4ff 000fc400
+  words:   1b097223 00000037 00010009 000fc800
+  words:   1e347981 0000003f 0c1e8d00 00004800
+  words:   281e7811 00000020 000e20ff 001fc600
+  words:   18087223 00000038 00010008 020fc600
+  words:   1e1e7a10 00400c00 07f1e0ff 000fc600
+  words:   19087223 00000039 00010008 000fcc00
+  words:   1a087223 0000003a 00010008 000fc800
+  words:   ff1f7a10 00400d00 007fe4ff 000fc400
+  words:   1b087223 0000003b 00010008 000fc800
+  words:   1e387981 0000003f 0c1e8d00 00014800
+  words:   001e7810 00000002 07ffe024 001fc600
+  words:   20187819 00000010 00000cff 004fc600
+  words:   1e1f7819 00000004 00000cff 000fc400
+  words:   20197812 0000ffff 078e30ff 000fc200
+  words:   18177223 0000002c 00010017 010fc600
+  words:   1f207a10 00400c00 07f1e0ff 000fc400
+  words:   211a7819 00000010 00000cff 000fc200
+  words:   19177223 0000002d 00010017 000fca00
+  words:   211b7812 0000ffff 078e30ff 000fc200
+  words:   1a177223 0000002e 00010017 000fc400
+  words:   031f7210 00000003 07ffe01e 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   1b177223 0000002f 00010017 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   202c7981 0000003f 0c1e8d00 00008200
+  words:   18167223 00000030 00010016 008fc600
+  words:   1f207a10 00400c00 07f1e0ff 001fc600
+  words:   19167223 00000031 00010016 000fcc00
+  words:   1a167223 00000032 00010016 000fc400
+  words:   031f7211 0000001e 000e10ff 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   1b167223 00000033 00010016 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   20307981 0000003f 0c1e8d00 0000c200
+  words:   18157223 00000034 00010015 002fc600
+  words:   1f207a10 00400c00 07f1e0ff 001fc600
+  words:   19157223 00000035 00010015 000fcc00
+  words:   1a157223 00000036 00010015 000fc400
+  words:   031f7824 00000006 000e001e 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   1b157223 00000037 00010015 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   20347981 0000003f 0c1e8d00 00004200
+  words:   18147223 00000038 00010014 020fc600
+  words:   1f207a10 00400c00 07f1e0ff 001fc600
+  words:   19147223 00000039 00010014 000fcc00
+  words:   1a147223 0000003a 00010014 000fc400
+  words:   031e7211 0000001e 000e18ff 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   1b147223 0000003b 00010014 000fc400
+  words:   1e1f7819 00000004 00000cff 000fc400
+  words:   20387981 0000003f 0c1e8d00 00010200
+  words:   18137223 0000002c 00010013 004fc600
+  words:   1f207a10 00400c00 07f1e0ff 001fc600
+  words:   19137223 0000002d 00010013 000fcc00
+  words:   1a137223 0000002e 00010013 000fc400
+  words:   031f7210 00000003 07ffe01e 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   1b137223 0000002f 00010013 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   202c7981 0000003f 0c1e8d00 00008200
+  words:   18127223 00000030 00010012 008fc600
+  words:   1f207a10 00400c00 07f1e0ff 001fc600
+  words:   19127223 00000031 00010012 000fcc00
+  words:   1a127223 00000032 00010012 000fc400
+  words:   031f7211 0000001e 000e10ff 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   1b127223 00000033 00010012 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   20307981 0000003f 0c1e8d00 0000c200
+  words:   18117223 00000034 00010011 002fc600
+  words:   1f207a10 00400c00 07f1e0ff 001fc600
+  words:   19117223 00000035 00010011 000fcc00
+  words:   1a117223 00000036 00010011 000fc400
+  words:   031f7824 00000006 000e001e 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   1b117223 00000037 00010011 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   20347981 0000003f 0c1e8d00 00004200
+  words:   18107223 00000038 00010010 010fc600
+  words:   1f207a10 00400c00 07f1e0ff 001fc600
+  words:   19107223 00000039 00010010 000fcc00
+  words:   1a107223 0000003a 00010010 000fc400
+  words:   031e7211 0000001e 000e18ff 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   1b107223 0000003b 00010010 000fc400
+  words:   1e1f7819 00000004 00000cff 000fc400
+  words:   20387981 0000003f 0c1e8d00 00010200
+  words:   180f7223 0000002c 0001000f 004fc600
+  words:   1f207a10 00400c00 07f1e0ff 001fc600
+  words:   190f7223 0000002d 0001000f 000fcc00
+  words:   1a0f7223 0000002e 0001000f 000fc400
+  words:   031f7210 00000003 07ffe01e 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   1b0f7223 0000002f 0001000f 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   202c7981 0000003f 0c1e8d00 00008200
+  words:   180e7223 00000030 0001000e 008fc600
+  words:   1f207a10 00400c00 07f1e0ff 001fc600
+  words:   190e7223 00000031 0001000e 000fcc00
+  words:   1a0e7223 00000032 0001000e 000fc400
+  words:   031f7211 0000001e 000e10ff 000fc400
+  words:   ff217a10 00400d00 007fe4ff 000fc400
+  words:   1b0e7223 00000033 0001000e 000fc400
+  words:   1f1f7819 00000004 00000cff 000fc400
+  words:   20307981 0000003f 0c1e8d00 0000c800
+  words:   1f207a10 00400c00 07f1e0ff 001fca00
+  words:   031e7824 00000006 000e001e 000fcc00
+  words:   1e1e7819 00000004 00000cff 000fc200
+  words:   180d7223 00000034 0001000d 002fc200
+  words:   ff217a10 00400d00 007fe4ff 000fc200
+  words:   180c7223 00000038 0001000c 010fc600
+  words:   1e1e7a10 00400c00 07f1e0ff 000fc400
+  words:   190d7223 00000035 0001000d 000fc200
+  words:   190c7223 00000039 0001000c 000fca00
+  words:   1a0d7223 00000036 0001000d 000fc200
+  words:   1a0c7223 0000003a 0001000c 000fc800
+  words:   ff1f7a10 00400d00 007fe4ff 000fc200
+  words:   1b0d7223 00000037 0001000d 000fc200
+  words:   1b0c7223 0000003b 0001000c 000fc600
+  words:   20347981 0000003f 0c1e8d00 000e0200
+  words:   1e387981 0000003f 0c1e8d00 000e4600
+  words:   180b7223 0000002c 0001000b 004fc200
+  words:   180a7223 00000030 0001000a 008fc200
+  words:   18097223 00000034 00010009 001fc200
+  words:   18087223 00000038 00010008 002fc200
+  words:   001e7811 00000030 000e20ff 000fc400
+  words:   190b7223 0000002d 0001000b 000fc200
+  words:   190a7223 00000031 0001000a 000fc200
+  words:   19097223 00000035 00010009 000fc200
+  words:   19087223 00000039 00010008 000fc200
+  words:   1e1e7a10 00400c00 07f1e0ff 000fc400
+  words:   1a0b7223 0000002e 0001000b 000fc200
+  words:   1a0a7223 00000032 0001000a 000fc200
+  words:   1a097223 00000036 00010009 000fc200
+  words:   1a087223 0000003a 00010008 000fc400
+  words:   22187819 00000010 00000cff 000fc200
+  words:   1b0b7223 0000002f 0001000b 000fc200
+  words:   1b0a7223 00000033 0001000a 000fc200
+  words:   1b097223 00000037 00010009 000fc200
+  words:   1b087223 0000003b 00010008 000fc200
+  words:   22197812 0000ffff 078e30ff 000fc200
+  words:   ff1f7a10 00400d00 007fe4ff 000fc200
+  words:   231a7819 00000010 00000cff 000fc200
+  words:   231b7812 0000ffff 078e30ff 000fc400
+  words:   1c1c7811 00000030 000e20ff 000fc400
+  words:   1e207981 0000003f 0c1e8d00 00004800
+  words:   1c1e7a10 00400c00 07f1e0ff 001fd600
+  words:   1d1c7811 00000030 000e20ff 000fc400
+  words:   ff1f7a10 00400d00 007fe4ff 000fc800
+  words:   1c1c7a10 00400c00 07f1e0ff 000fda00
+  words:   ff1d7a10 00400d00 007fe4ff 000fca00
+  words:   1e2c7981 0000003f 0c1e8d00 000e0200
+  words:   1c307981 0000003f 0c1e8d00 0004c800
+  words:   281c7811 00000030 000e20ff 004fcc00
+  words:   1c1c7a10 00400c00 07f1e0ff 000fda00
+  words:   ff1d7a10 00400d00 007fe4ff 000fc800
+  words:   00007810 00000003 07ffe024 000fc400
+  words:   1c287981 0000003f 0c1e8d00 00050800
+  words:   001c7819 00000004 00000cff 004fc600
+  words:   18177223 00000020 00010017 002fc600
+  words:   1c1c7a10 00400c00 07f1e0ff 000fc600
+  words:   19177223 00000021 00010017 000fcc00
+  words:   1a177223 00000022 00010017 000fc800
+  words:   ff1d7a10 00400d00 007fe4ff 000fc400
+  words:   1b177223 00000023 00010017 000fc800
+  words:   1c207981 0000003f 0c1e8d00 00028800
+  words:   031c7210 00000003 07ffe000 002fcc00
+  words:   1c1c7819 00000004 00000cff 000fcc00
+  words:   1c1c7a10 00400c00 07f1e0ff 000fda00
+  words:   ff1d7a10 00400d00 007fe4ff 000fcc00
+  words:   1c247981 0000003f 0c1e8d00 00034800
+  words:   031c7211 00000000 000e10ff 002fcc00
+  words:   1c1c7819 00000004 00000cff 000fc600
+  words:   18147223 00000028 00010014 010fc600
+  words:   1c1c7a10 00400c00 07f1e0ff 000fc600
+  words:   19147223 00000029 00010014 000fcc00
+  words:   1a147223 0000002a 00010014 000fc800
+  words:   ff1d7a10 00400d00 007fe4ff 000fc400
+  words:   1b147223 0000002b 00010014 000fc800
+  words:   1c287981 0000003f 0c1e8d00 00030800
+  words:   031c7824 00000006 000e0000 002fcc00
+  words:   1c1c7819 00000004 00000cff 000fc600
+  words:   18167223 0000002c 00010016 001fc600
+  words:   1c1c7a10 00400c00 07f1e0ff 000fc600
+  words:   19167223 0000002d 00010016 000fcc00
+  words:   1a167223 0000002e 00010016 000fc800
+  words:   ff1d7a10 00400d00 007fe4ff 000fc400
+  words:   1b167223 0000002f 00010016 000fc400
+  words:   03007211 00000000 000e18ff 000fc400
+  words:   1c2c7981 0000003f 0c1e8d00 00004800
+  words:   001c7819 00000004 00000cff 001fc600
+  words:   18137223 00000020 00010013 004fc600
+  words:   1c1c7a10 00400c00 07f1e0ff 000fc600
+  words:   19137223 00000021 00010013 000fcc00
+  words:   1a137223 00000022 00010013 000fc800
+  words:   ff1d7a10 00400d00 007fe4ff 000fc400
+  words:   1b137223 00000023 00010013 000fc800
+  words:   1c207981 0000003f 0c1e8d00 00008800
+  words:   031c7210 00000003 07ffe000 001fcc00
+  words:   1c1c7819 00000004 00000cff 000fc600
+  words:   18127223 00000024 00010012 020fc600
+  words:   1c1c7a10 00400c00 07f1e0ff 000fc600
+  words:   19127223 00000025 00010012 000fcc00
+  words:   1a127223 00000026 00010012 000fc800
+  words:   ff1d7a10 00400d00 007fe4ff 000fc400
+  words:   1b127223 00000027 00010012 000fc800
+  words:   1c247981 0000003f 0c1e8d00 00014800
+  words:   031c7211 00000000 000e10ff 001fcc00
+  words:   1c1c7819 00000004 00000cff 000fc600
+  words:   18117223 00000028 00010011 010fc600
+  words:   1c1c7a10 00400c00 07f1e0ff 000fc600
+  words:   19117223 00000029 00010011 000fcc00
+  words:   1a117223 0000002a 00010011 000fc800
+  words:   ff1d7a10 00400d00 007fe4ff 000fc400
+  words:   1b117223 0000002b 00010011 000fc800
+  words:   1c287981 0000003f 0c1e8d00 00010800
+  words:   031c7824 00000006 000e0000 001fcc00
+  words:   1c1c7819 00000004 00000cff 000fc600
+  words:   18107223 0000002c 00010010 002fc600
+  words:   1c1c7a10 00400c00 07f1e0ff 000fc600
+  words:   19107223 0000002d 00010010 000fcc00
+  words:   1a107223 0000002e 00010010 000fc800
+  words:   ff1d7a10 00400d00 007fe4ff 000fc400
+  words:   1b107223 0000002f 00010010 000fc400
+  words:   03007211 00000000 000e18ff 000fc400
+  words:   1c2c7981 0000003f 0c1e8d00 00004800
+  words:   001c7819 00000004 00000cff 001fc600
+  words:   180f7223 00000020 0001000f 004fc600
+  words:   1c1c7a10 00400c00 07f1e0ff 000fc600
+  words:   190f7223 00000021 0001000f 000fcc00
+  words:   1a0f7223 00000022 0001000f 000fc800
+  words:   ff1d7a10 00400d00 007fe4ff 000fc400
+  words:   1b0f7223 00000023 0001000f 000fc800
+  words:   1c207981 0000003f 0c1e8d00 00008800
+  words:   031c7210 00000003 07ffe000 001fcc00
+  words:   1c1c7819 00000004 00000cff 000fc600
+  words:   180e7223 00000024 0001000e 020fc600
+  words:   1c1c7a10 00400c00 07f1e0ff 000fc600
+  words:   190e7223 00000025 0001000e 000fcc00
+  words:   1a0e7223 00000026 0001000e 000fc800
+  words:   ff1d7a10 00400d00 007fe4ff 000fc400
+  words:   1b0e7223 00000027 0001000e 000fc800
+  words:   1c247981 0000003f 0c1e8d00 00014800
+  words:   031c7211 00000000 000e10ff 001fcc00
+  words:   1c1c7819 00000004 00000cff 000fc600
+  words:   180d7223 00000028 0001000d 010fc600
+  words:   1c1c7a10 00400c00 07f1e0ff 000fc600
+  words:   190d7223 00000029 0001000d 000fcc00
+  words:   1a0d7223 0000002a 0001000d 000fc400
+  words:   03007824 00000006 000e0000 000fc400
+  words:   ff1d7a10 00400d00 007fe4ff 000fc400
+  words:   1b0d7223 0000002b 0001000d 000fc400
+  words:   00007819 00000004 00000cff 000fc400
+  words:   1c287981 0000003f 0c1e8d00 00010200
+  words:   180c7223 0000002c 0001000c 002fc600
+  words:   001c7a10 00400c00 07f1e0ff 001fc600
+  words:   190c7223 0000002d 0001000c 000fcc00
+  words:   1a0c7223 0000002e 0001000c 000fc800
+  words:   ff1d7a10 00400d00 007fe4ff 000fc400
+  words:   1b0c7223 0000002f 0001000c 000fc800
+  words:   1c2c7981 0000003f 0c1e8d00 000e0200
+  words:   18007223 00000020 0001000b 004fc600
+  words:   18157223 00000030 00010015 008fc200
+  words:   180a7223 00000024 0001000a 020fc200
+  words:   18097223 00000028 00010009 010fc200
+  words:   19007223 00000021 00010000 000fc200
+  words:   18087223 0000002c 00010008 001fc400
+  words:   19157223 00000031 00010015 000fc200
+  words:   190a7223 00000025 0001000a 000fc200
+  words:   19097223 00000029 00010009 000fc200
+  words:   1a007223 00000022 00010000 000fc200
+  words:   19087223 0000002d 00010008 000fc400
+  words:   1a157223 00000032 00010015 000fc200
+  words:   1a0a7223 00000026 0001000a 000fc200
+  words:   1a097223 0000002a 00010009 000fc200
+  words:   1b0b7223 00000023 00010000 000fc200
+  words:   1a087223 0000002e 00010008 000fc400
+  words:   1b157223 00000033 00010015 000fc200
+  words:   07007810 00000002 07ffe0ff 000fc200
+  words:   1b0a7223 00000027 0001000a 000fc200
+  words:   1b097223 0000002b 00010009 000fc200
+  words:   1b087223 0000002f 00010008 000fc200
+  words:   07077810 00000003 07ffe0ff 000fc800
+  words:   003d7202 00000000 00000f00 000fc800
+  words:   00007202 00000007 00000f00 000fc800
+  words:   00077202 0000003d 00000f00 000fc200
+  words:   009c7947 ffffffc0 0383ffff 000fc200
+  words:   00077202 000000ff 00000f00 000fc200
+  words:   00087202 000000ff 00000f00 000fc200
+  words:   00097202 000000ff 00000f00 000fc200
+  words:   000a7202 000000ff 00000f00 000fc200
+  words:   000b7202 000000ff 00000f00 000fc200
+  words:   000c7202 000000ff 00000f00 000fc200
+  words:   000d7202 000000ff 00000f00 000fc200
+  words:   000e7202 000000ff 00000f00 000fc200
+  words:   000f7202 000000ff 00000f00 000fc200
+  words:   00107202 000000ff 00000f00 000fc200
+  words:   00117202 000000ff 00000f00 000fc200
+  words:   00127202 000000ff 00000f00 000fc200
+  words:   00137202 000000ff 00000f00 000fc200
+  words:   00147202 000000ff 00000f00 000fc200
+  words:   00157202 000000ff 00000f00 000fc200
+  words:   00167202 000000ff 00000f00 000fc200
+  words:   0700720c 00000003 03f06070 000fda00
+  words:   00a48947 00000004 03800000 000fc200
+  words:   0000720c 000000ff 03f05270 000fda00
+  words:   00108947 00000000 03800000 000fc200
+  words:   02017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 00000016 0c10e93f 0001c400
+  words:   0000780c 00000001 03f04070 000fda00
+  words:   00148947 00000000 03800000 001fc200
+  words:   02017210 00000006 07ffe0ff 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 00000015 0c10e93f 0001c400
+  words:   0000780c 00000002 03f04070 000fda00
+  words:   00148947 00000000 03800000 001fc200
+  words:   06017210 00000006 07ffe002 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 00000014 0c10e93f 0001c400
+  words:   0000780c 00000003 03f04070 000fda00
+  words:   00148947 00000000 03800000 001fc200
+  words:   06017824 00000003 000e0002 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 00000013 0c10e93f 0001c400
+  words:   0000780c 00000004 03f04070 000fda00
+  words:   00148947 00000000 03800000 001fc200
+  words:   06017211 00000002 000e10ff 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 00000012 0c10e93f 0001c400
+  words:   0000780c 00000005 03f04070 000fda00
+  words:   00148947 00000000 03800000 001fc200
+  words:   06017824 00000005 000e0002 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 00000011 0c10e93f 0001c400
+  words:   0000780c 00000006 03f04070 000fda00
+  words:   00148947 00000000 03800000 001fc200
+  words:   06017824 00000006 000e0002 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 00000010 0c10e93f 0001c400
+  words:   0000780c 00000007 03f04070 000fda00
+  words:   00148947 00000000 03800000 001fc200
+  words:   06017824 00000007 000e0002 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 0000000f 0c10e93f 0001c400
+  words:   0000780c 00000008 03f04070 000fda00
+  words:   00148947 00000000 03800000 001fc200
+  words:   06017211 00000002 000e18ff 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 0000000e 0c10e93f 0001c400
+  words:   0000780c 00000009 03f04070 000fda00
+  words:   00148947 00000000 03800000 001fc200
+  words:   06017824 00000009 000e0002 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 0000000d 0c10e93f 0001c400
+  words:   0000780c 0000000a 03f04070 000fda00
+  words:   00148947 00000000 03800000 001fc200
+  words:   06017824 0000000a 000e0002 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 0000000c 0c10e93f 0001c400
+  words:   0000780c 0000000b 03f04070 000fda00
+  words:   00148947 00000000 03800000 001fc200
+  words:   06017824 0000000b 000e0002 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 0000000b 0c10e93f 0001c400
+  words:   0000780c 0000000c 03f04070 000fda00
+  words:   00148947 00000000 03800000 001fc200
+  words:   06017824 0000000c 000e0002 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 0000000a 0c10e93f 0001c400
+  words:   0000780c 0000000d 03f04070 000fda00
+  words:   00148947 00000000 03800000 001fc200
+  words:   06017824 0000000d 000e0002 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01047a10 00401000 07f1e0ff 000fda00
+  words:   ff057a10 00401100 007fe4ff 000fcc00
+  words:   04007986 00000009 0c10e93f 0001c400
+  words:   0000780c 0000000e 03f04070 000fda00
+  words:   0000894d 00000000 03800000 001fc200
+  words:   06007824 0000000e 000e0002 000fcc00
+  words:   00007819 00000002 00000cff 000fcc00
+  words:   00007a10 00401000 07f1e0ff 000fda00
+  words:   ff017a10 00401100 007fe4ff 000fcc00
+  words:   00007986 00000008 0c10e93f 0001c400
+  words:   0000794d 00000000 03800000 001fc200
+  words:   04177210 00000007 07ffe0ff 000fcc00
+  words:   17177819 00000004 00000cff 000fcc00
+  words:   17187a10 00400000 07f1e0ff 000fda00
+  words:   ff197a10 00400100 007fe4ff 000fcc00
+  words:   181c7981 0000003f 0c1e8d00 000e0c00
+  words:   1c187819 00000010 00000cff 001fc200
+  words:   1c197812 0000ffff 078e30ff 000fc200
+  words:   1d1a7819 00000010 00000cff 000fc200
+  words:   1d1b7812 0000ffff 078e30ff 000fc600
+  words:   1e1c7819 00000010 00000cff 000fc200
+  words:   1e1d7812 0000ffff 078e30ff 000fc200
+  words:   0000720c 000000ff 03f05270 000fc400
+  words:   07177819 00000001 00000cff 000fc800
+  words:   1f1e7819 00000010 00000cff 000fc400
+  words:   01177224 00000005 000e0017 000fc400
+  words:   1f1f7812 0000ffff 078e30ff 000fc600
+  words:   00408947 00000000 03800000 000fc200
+  words:   17207819 00000004 00000cff 000fcc00
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fc800
+  words:   17227811 00000010 000e20ff 000fc400
+  words:   20247981 0000003f 0c1e8d00 00004800
+  words:   22207a10 00400c00 07f1e0ff 001fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e0200
+  words:   18167223 00000024 00010016 002fcc00
+  words:   19167223 00000025 00010016 000fcc00
+  words:   1a167223 00000026 00010016 000fcc00
+  words:   1b167223 00000027 00010016 000fcc00
+  words:   1c167223 00000028 00010016 001fcc00
+  words:   1d167223 00000029 00010016 000fcc00
+  words:   1e167223 0000002a 00010016 000fcc00
+  words:   1f167223 0000002b 00010016 000fc800
+  words:   0000780c 00000001 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03207210 00000003 07ffe017 000fcc00
+  words:   20217819 00000004 00000cff 000fcc00
+  words:   21227a10 00400c00 07f1e0ff 000fda00
+  words:   ff237a10 00400d00 007fe4ff 000fc200
+  words:   20207811 00000010 000e20ff 000fca00
+  words:   22247981 0000003f 0c1e8d00 000e0200
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e4200
+  words:   18157223 00000024 00010015 001fcc00
+  words:   19157223 00000025 00010015 000fcc00
+  words:   1a157223 00000026 00010015 000fcc00
+  words:   1b157223 00000027 00010015 000fcc00
+  words:   1c157223 00000028 00010015 002fcc00
+  words:   1d157223 00000029 00010015 000fcc00
+  words:   1e157223 0000002a 00010015 000fcc00
+  words:   1f157223 0000002b 00010015 000fc800
+  words:   0000780c 00000002 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03207211 00000017 000e10ff 000fcc00
+  words:   20217819 00000004 00000cff 000fcc00
+  words:   21227a10 00400c00 07f1e0ff 000fda00
+  words:   ff237a10 00400d00 007fe4ff 000fc200
+  words:   20207811 00000010 000e20ff 000fca00
+  words:   22247981 0000003f 0c1e8d00 000e0200
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e4200
+  words:   18147223 00000024 00010014 001fcc00
+  words:   19147223 00000025 00010014 000fcc00
+  words:   1a147223 00000026 00010014 000fcc00
+  words:   1b147223 00000027 00010014 000fcc00
+  words:   1c147223 00000028 00010014 002fcc00
+  words:   1d147223 00000029 00010014 000fcc00
+  words:   1e147223 0000002a 00010014 000fcc00
+  words:   1f147223 0000002b 00010014 000fc800
+  words:   0000780c 00000003 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03207824 00000006 000e0017 000fcc00
+  words:   20217819 00000004 00000cff 000fcc00
+  words:   21227a10 00400c00 07f1e0ff 000fda00
+  words:   ff237a10 00400d00 007fe4ff 000fc200
+  words:   20207811 00000010 000e20ff 000fca00
+  words:   22247981 0000003f 0c1e8d00 000e0200
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e4200
+  words:   18137223 00000024 00010013 001fcc00
+  words:   19137223 00000025 00010013 000fcc00
+  words:   1a137223 00000026 00010013 000fcc00
+  words:   1b137223 00000027 00010013 000fcc00
+  words:   1c137223 00000028 00010013 002fcc00
+  words:   1d137223 00000029 00010013 000fcc00
+  words:   1e137223 0000002a 00010013 000fcc00
+  words:   1f137223 0000002b 00010013 000fc800
+  words:   0000780c 00000004 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03207211 00000017 000e18ff 000fcc00
+  words:   20217819 00000004 00000cff 000fcc00
+  words:   21227a10 00400c00 07f1e0ff 000fda00
+  words:   ff237a10 00400d00 007fe4ff 000fc200
+  words:   20207811 00000010 000e20ff 000fca00
+  words:   22247981 0000003f 0c1e8d00 000e0200
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e4200
+  words:   18127223 00000024 00010012 001fcc00
+  words:   19127223 00000025 00010012 000fcc00
+  words:   1a127223 00000026 00010012 000fcc00
+  words:   1b127223 00000027 00010012 000fcc00
+  words:   1c127223 00000028 00010012 002fcc00
+  words:   1d127223 00000029 00010012 000fcc00
+  words:   1e127223 0000002a 00010012 000fcc00
+  words:   1f127223 0000002b 00010012 000fc800
+  words:   0000780c 00000005 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03207824 0000000a 000e0017 000fcc00
+  words:   20217819 00000004 00000cff 000fcc00
+  words:   21227a10 00400c00 07f1e0ff 000fda00
+  words:   ff237a10 00400d00 007fe4ff 000fc200
+  words:   20207811 00000010 000e20ff 000fca00
+  words:   22247981 0000003f 0c1e8d00 000e0200
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e4200
+  words:   18117223 00000024 00010011 001fcc00
+  words:   19117223 00000025 00010011 000fcc00
+  words:   1a117223 00000026 00010011 000fcc00
+  words:   1b117223 00000027 00010011 000fcc00
+  words:   1c117223 00000028 00010011 002fcc00
+  words:   1d117223 00000029 00010011 000fcc00
+  words:   1e117223 0000002a 00010011 000fcc00
+  words:   1f117223 0000002b 00010011 000fc800
+  words:   0000780c 00000006 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03207824 0000000c 000e0017 000fcc00
+  words:   20217819 00000004 00000cff 000fcc00
+  words:   21227a10 00400c00 07f1e0ff 000fda00
+  words:   ff237a10 00400d00 007fe4ff 000fc200
+  words:   20207811 00000010 000e20ff 000fca00
+  words:   22247981 0000003f 0c1e8d00 000e0200
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e4200
+  words:   18107223 00000024 00010010 001fcc00
+  words:   19107223 00000025 00010010 000fcc00
+  words:   1a107223 00000026 00010010 000fcc00
+  words:   1b107223 00000027 00010010 000fcc00
+  words:   1c107223 00000028 00010010 002fcc00
+  words:   1d107223 00000029 00010010 000fcc00
+  words:   1e107223 0000002a 00010010 000fcc00
+  words:   1f107223 0000002b 00010010 000fc800
+  words:   0000780c 00000007 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03207824 0000000e 000e0017 000fcc00
+  words:   20217819 00000004 00000cff 000fcc00
+  words:   21227a10 00400c00 07f1e0ff 000fda00
+  words:   ff237a10 00400d00 007fe4ff 000fc200
+  words:   20207811 00000010 000e20ff 000fca00
+  words:   22247981 0000003f 0c1e8d00 000e0200
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e4200
+  words:   180f7223 00000024 0001000f 001fcc00
+  words:   190f7223 00000025 0001000f 000fcc00
+  words:   1a0f7223 00000026 0001000f 000fcc00
+  words:   1b0f7223 00000027 0001000f 000fcc00
+  words:   1c0f7223 00000028 0001000f 002fcc00
+  words:   1d0f7223 00000029 0001000f 000fcc00
+  words:   1e0f7223 0000002a 0001000f 000fcc00
+  words:   1f0f7223 0000002b 0001000f 000fc800
+  words:   0000780c 00000008 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03207211 00000017 000e20ff 000fcc00
+  words:   20217819 00000004 00000cff 000fcc00
+  words:   21227a10 00400c00 07f1e0ff 000fda00
+  words:   ff237a10 00400d00 007fe4ff 000fc200
+  words:   20207811 00000010 000e20ff 000fca00
+  words:   22247981 0000003f 0c1e8d00 000e0200
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e4200
+  words:   180e7223 00000024 0001000e 001fcc00
+  words:   190e7223 00000025 0001000e 000fcc00
+  words:   1a0e7223 00000026 0001000e 000fcc00
+  words:   1b0e7223 00000027 0001000e 000fcc00
+  words:   1c0e7223 00000028 0001000e 002fcc00
+  words:   1d0e7223 00000029 0001000e 000fcc00
+  words:   1e0e7223 0000002a 0001000e 000fcc00
+  words:   1f0e7223 0000002b 0001000e 000fc800
+  words:   0000780c 00000009 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03207824 00000012 000e0017 000fcc00
+  words:   20217819 00000004 00000cff 000fcc00
+  words:   21227a10 00400c00 07f1e0ff 000fda00
+  words:   ff237a10 00400d00 007fe4ff 000fc200
+  words:   20207811 00000010 000e20ff 000fca00
+  words:   22247981 0000003f 0c1e8d00 000e0200
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e4200
+  words:   180d7223 00000024 0001000d 001fcc00
+  words:   190d7223 00000025 0001000d 000fcc00
+  words:   1a0d7223 00000026 0001000d 000fcc00
+  words:   1b0d7223 00000027 0001000d 000fcc00
+  words:   1c0d7223 00000028 0001000d 002fcc00
+  words:   1d0d7223 00000029 0001000d 000fcc00
+  words:   1e0d7223 0000002a 0001000d 000fcc00
+  words:   1f0d7223 0000002b 0001000d 000fc800
+  words:   0000780c 0000000a 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03207824 00000014 000e0017 000fcc00
+  words:   20217819 00000004 00000cff 000fcc00
+  words:   21227a10 00400c00 07f1e0ff 000fda00
+  words:   ff237a10 00400d00 007fe4ff 000fc200
+  words:   20207811 00000010 000e20ff 000fca00
+  words:   22247981 0000003f 0c1e8d00 000e0200
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e4200
+  words:   180c7223 00000024 0001000c 001fcc00
+  words:   190c7223 00000025 0001000c 000fcc00
+  words:   1a0c7223 00000026 0001000c 000fcc00
+  words:   1b0c7223 00000027 0001000c 000fcc00
+  words:   1c0c7223 00000028 0001000c 002fcc00
+  words:   1d0c7223 00000029 0001000c 000fcc00
+  words:   1e0c7223 0000002a 0001000c 000fcc00
+  words:   1f0c7223 0000002b 0001000c 000fc800
+  words:   0000780c 0000000b 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03207824 00000016 000e0017 000fcc00
+  words:   20217819 00000004 00000cff 000fcc00
+  words:   21227a10 00400c00 07f1e0ff 000fda00
+  words:   ff237a10 00400d00 007fe4ff 000fc200
+  words:   20207811 00000010 000e20ff 000fca00
+  words:   22247981 0000003f 0c1e8d00 000e0200
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e4200
+  words:   180b7223 00000024 0001000b 001fcc00
+  words:   190b7223 00000025 0001000b 000fcc00
+  words:   1a0b7223 00000026 0001000b 000fcc00
+  words:   1b0b7223 00000027 0001000b 000fcc00
+  words:   1c0b7223 00000028 0001000b 002fcc00
+  words:   1d0b7223 00000029 0001000b 000fcc00
+  words:   1e0b7223 0000002a 0001000b 000fcc00
+  words:   1f0b7223 0000002b 0001000b 000fc800
+  words:   0000780c 0000000c 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03207824 00000018 000e0017 000fcc00
+  words:   20217819 00000004 00000cff 000fcc00
+  words:   21227a10 00400c00 07f1e0ff 000fda00
+  words:   ff237a10 00400d00 007fe4ff 000fc200
+  words:   20207811 00000010 000e20ff 000fca00
+  words:   22247981 0000003f 0c1e8d00 000e0200
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e4200
+  words:   180a7223 00000024 0001000a 001fcc00
+  words:   190a7223 00000025 0001000a 000fcc00
+  words:   1a0a7223 00000026 0001000a 000fcc00
+  words:   1b0a7223 00000027 0001000a 000fcc00
+  words:   1c0a7223 00000028 0001000a 002fcc00
+  words:   1d0a7223 00000029 0001000a 000fcc00
+  words:   1e0a7223 0000002a 0001000a 000fcc00
+  words:   1f0a7223 0000002b 0001000a 000fc800
+  words:   0000780c 0000000d 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03207824 0000001a 000e0017 000fcc00
+  words:   20217819 00000004 00000cff 000fcc00
+  words:   21227a10 00400c00 07f1e0ff 000fda00
+  words:   ff237a10 00400d00 007fe4ff 000fc200
+  words:   20207811 00000010 000e20ff 000fca00
+  words:   22247981 0000003f 0c1e8d00 000e0200
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e4200
+  words:   18097223 00000024 00010009 001fcc00
+  words:   19097223 00000025 00010009 000fcc00
+  words:   1a097223 00000026 00010009 000fcc00
+  words:   1b097223 00000027 00010009 000fcc00
+  words:   1c097223 00000028 00010009 002fcc00
+  words:   1d097223 00000029 00010009 000fcc00
+  words:   1e097223 0000002a 00010009 000fcc00
+  words:   1f097223 0000002b 00010009 000fc800
+  words:   0000780c 0000000e 03f04070 000fda00
+  words:   00448947 00000000 03800000 000fc200
+  words:   03177824 0000001c 000e0017 000fcc00
+  words:   17207819 00000004 00000cff 000fcc00
+  words:   20207a10 00400c00 07f1e0ff 000fda00
+  words:   ff217a10 00400d00 007fe4ff 000fc800
+  words:   17177811 00000010 000e20ff 000fc400
+  words:   20247981 0000003f 0c1e8d00 00004800
+  words:   17207a10 00400c00 07f1e0ff 001fda00
+  words:   ff217a10 00400d00 007fe4ff 000fcc00
+  words:   20287981 0000003f 0c1e8d00 000e0200
+  words:   18087223 00000024 00010008 002fcc00
+  words:   19087223 00000025 00010008 000fcc00
+  words:   1a087223 00000026 00010008 000fcc00
+  words:   1b087223 00000027 00010008 000fcc00
+  words:   1c087223 00000028 00010008 001fcc00
+  words:   1d087223 00000029 00010008 000fcc00
+  words:   1e087223 0000002a 00010008 000fcc00
+  words:   1f087223 0000002b 00010008 000fc800
+  words:   07077810 00000001 07ffe0ff 000fca00
+  words:   00a07947 ffffffe4 0383ffff 000fc200
+  Branch registers: 0
+  reads from c[0x1]: 0x0 0x4 0x10 0x14 0x20 0x24 0x30 0x34 0x40 0x44 
+  reads from c[0x0]: 0x0 
+program pre_qk_rope_v
+  compiled: glslangValidator -V pre_qk_rope_v.comp
+  source: #version 450
+  source: // Batched Q/K per-head RMSNorm + RoPE and V transpose-copy into VC for prefill (1 <= n <= 64).
+  source: // Matches trial/qwen-fast/sum_norm.comp (VC layout) and qk_rope.comp (Q/KC norm + RoPE) bit-for-bit.
+  source: //
+  source: // Parameters:
+  source: //   p[0]: qNormOff (32-bit word offset inside bound layer weights)
+  source: //   p[1]: kNormOff (32-bit word offset inside bound layer weights)
+  source: //   p[2]: c = layer * most * kDim (element offset in both KC and VC)
+  source: //   p[3]: qDim = qHeads * 128
+  source: //   p[4]: kDim = kvHeads * 128
+  source: //   p[5]: most (positions capacity of caches, multiple of 4, <= 8192)
+  source: // Launch n * (qDim + 2 * kDim) / 64 groups of 64.
+  source: layout(local_size_x = 64) in;
+  source: layout(set = 0, binding = 0) readonly buffer W { uint w[]; };        // layer weights base (wLayer l)
+  source: layout(set = 0, binding = 1) readonly buffer P { uint p[]; };        // p[0..5] as above
+  source: layout(set = 0, binding = 2) readonly buffer CTRL { uint ctrl[]; };  // ctrl[0]: basePos, ctrl[1]: n, ctrl[16..79]: turns
+  source: layout(set = 0, binding = 3) readonly buffer QKV { vec4 qkv[]; };    // in: [n, qDim + 2 * kDim]
+  source: layout(set = 0, binding = 4) writeonly buffer Q { float q[]; };      // out: [n, qDim]
+  source: layout(set = 0, binding = 5) writeonly buffer KC { float kc[]; };    // out: [layer][pos][kDim]
+  source: layout(set = 0, binding = 6) writeonly buffer VC { float vc[]; };    // out: [layer][kDim][pos]
+  source: void main() {
+  source:   uint idx = gl_GlobalInvocationID.x;
+  source:   uint qDim = p[3];
+  source:   uint kDim = p[4];
+  source:   uint qkvDim = qDim + 2u * kDim;
+  source:   uint n = ctrl[1];
+  source:   if (idx >= n * qkvDim) return;
+  source:   uint t = idx / qkvDim;
+  source:   uint i = idx - t * qkvDim;
+  source:   uint pos = ctrl[0] + t;
+  source: 
+  source:   if (i >= qDim + kDim) {
+  source:     uint vi = i - (qDim + kDim);
+  source:     vc[p[2] + vi * p[5] + pos] = qkv[(t * qkvDim + i) >> 2][i & 3u];
+  source:     return;
+  source:   }
+  source: 
+  source:   uint d = i & 127u;
+  source:   uint hq = (t * qkvDim + (i & ~127u)) >> 2;
+  source:   vec4 s = vec4(0.0);
+  source:   for (uint c = 0u; c < 32u; c++) {
+  source:     vec4 v = qkv[hq + c];
+  source:     s += v * v;
+  source:   }
+  source:   float r = inversesqrt(((s.x + s.y) + (s.z + s.w)) * (1.0 / 128.0) + 1e-6);
+  source:   uint d2 = d ^ 64u;
+  source:   uint goff = i < qDim ? p[0] : p[1];
+  source:   uint ua = w[goff + (d >> 1)], ub = w[goff + (d2 >> 1)];
+  source:   float a = qkv[hq + (d >> 2)][d & 3u] * r * uintBitsToFloat((ua >> ((d & 1u) * 16u)) << 16);
+  source:   float b = qkv[hq + (d2 >> 2)][d2 & 3u] * r * uintBitsToFloat((ub >> ((d2 & 1u) * 16u)) << 16);
+  source:   float ang = float(int(pos * ctrl[16u + (d & 63u)])) * (6.283185307179586 / 4294967296.0);
+  source:   float co = cos(ang), si = sin(ang);
+  source:   float o = d < 64u ? a * co - b * si : a * co + b * si;
+  source:   if (i < qDim) q[t * qDim + i] = o;
+  source:   else kc[p[2] + pos * kDim + (i - qDim)] = o;
+  source: }
+  SM: 90
+  Local size: 64 1 1
+  Instruction count: 409
+  Num GPRs: 24
+  SLM size: 0
+  Shared size: 0
+  Control barriers: 0
+  Spills/fills mem: 0/0
+  words:   00007919 00000000 00002500 000e0200
+  words:   00017919 00000000 00002100 000e4200
+  words:   00027a02 00400400 00000f00 000fc200
+  words:   00037a02 00400500 00000f00 000fcc00
+  words:   02047981 00000c3f 0c1e8900 000e8200
+  words:   02057981 0000103f 0c1e8900 000ec200
+  words:   00067a02 00400800 00000f00 000fc200
+  words:   00077a02 00400900 00000f00 000fcc00
+  words:   06087981 0000043f 0c1e8900 000f0200
+  words:   00007a10 00000000 07ffe0ff 001fc800
+  words:   05097210 00000005 07ffe004 00cfc400
+  words:   00007211 00000001 000e30ff 002fc800
+  words:   08017224 00000009 000e00ff 010fcc00
+  words:   0000720c 00000001 03f01070 000fda00
+  words:   0000894d 00000000 03800000 000fc200
+  words:   00017306 00000009 00201000 000e0c00
+  words:   00017308 00000001 00001000 001e0c00
+  words:   01017820 4f7ffffe 004100ff 001fcc00
+  words:   00017305 00000001 0021d000 000e0c00
+  words:   09087224 00000001 000e00ff 001fcc00
+  words:   ff087210 80000008 07ffe0ff 000fcc00
+  words:   010a7225 00000008 000e00ff 000fcc00
+  words:   01017210 0000000b 07ffe0ff 000fcc00
+  words:   000a7225 00000001 000e00ff 000fcc00
+  words:   0b017224 00000009 000e00ff 000fcc00
+  words:   00017210 80000001 07ffe0ff 000fcc00
+  words:   0100720c 00000009 03f06070 000fce00
+  words:   01087210 80000009 07ffe0ff 000fcc00
+  words:   08017207 00000001 00000000 000fcc00
+  words:   0100720c 00000009 03f26070 000fd000
+  words:   06017981 0000003f 0c1e8900 00004800
+  words:   ff067807 00000001 04000000 001fc200
+  words:   ff077807 00000001 04800000 000fcc00
+  words:   0b067210 00000006 07ffe007 000fcc00
+  words:   06077224 00000009 000e00ff 000fcc00
+  words:   00087210 80000007 07ffe0ff 000fc200
+  words:   04097210 00000005 07ffe0ff 000fcc00
+  words:   0800720c 00000009 03f06070 000fd400
+  words:   01017210 00000006 07ffe0ff 002fc400
+  words:   080a7812 00000003 078ec0ff 000fc200
+  words:   00408947 00000000 03800000 000fc200
+  words:   02047981 0000083f 0c1e8900 00004800
+  words:   02027981 0000143f 0c1e8900 001e0200
+  words:   ff007819 00000002 00011e00 000fcc00
+  words:   00007819 00000004 00000cff 000fcc00
+  words:   0a007211 00000000 000e10ff 000fcc00
+  words:   00067a10 00400c00 07f1e0ff 000fd000
+  words:   08007210 80000009 07ffe0ff 000fca00
+  words:   ff077a10 00400d00 007fe4ff 000fc200
+  words:   00007224 00000002 000e00ff 001fca00
+  words:   06027981 0000003f 0c1e8900 000e0200
+  words:   04007210 00000000 07ffe001 002fcc00
+  words:   00007819 00000002 00000cff 000fcc00
+  words:   00007a10 00401800 07f1e0ff 000fda00
+  words:   ff017a10 00401900 007fe4ff 000fcc00
+  words:   00007986 00000002 0c10e93f 0011c400
+  words:   0000794d 00000000 03800000 001fc200
+  words:   08097812 0000007f 078e30ff 000fcc00
+  words:   07077210 00000009 07ffe0ff 000fcc00
+  words:   ff077819 00000002 00011e07 000fcc00
+  words:   07097819 00000004 00000cff 000fcc00
+  words:   090c7a10 00400c00 07f1e0ff 000fda00
+  words:   ff0d7a10 00400d00 007fe4ff 000fc800
+  words:   07097811 00000010 000e20ff 000fc400
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   090c7a10 00400c00 07f1e0ff 001fd200
+  words:   08007812 0000007f 078ec0ff 000fc400
+  words:   000f7202 00000003 00000f00 000fc200
+  words:   000e7202 00000002 00000f00 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   000b7202 00000001 00000f00 000fc200
+  words:   00097202 00000000 00000f00 000fc800
+  words:   0c007981 0000003f 0c1e8d00 00008800
+  words:   070c7811 00000020 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fca00
+  words:   00007220 00000000 004100ff 004fc200
+  words:   01017220 00000001 004100ff 000fc400
+  words:   02027220 00000002 004100ff 000fc200
+  words:   03037220 00000003 004100ff 000fc400
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000030 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000040 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000050 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000060 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000070 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000080 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000090 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 000000a0 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 000000b0 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 000000c0 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 000000d0 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 000000e0 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 000000f0 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000100 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000110 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000120 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000130 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000140 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000150 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000160 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000170 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000180 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 00000190 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 000001a0 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 000001b0 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 000001c0 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 000001d0 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 000001e0 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 00004800
+  words:   070c7811 000001f0 000e20ff 001fcc00
+  words:   0c0c7a10 00400c00 07f1e0ff 000fd600
+  words:   10007223 00000010 00010000 002fc200
+  words:   11017223 00000011 00010001 000fc200
+  words:   ff0d7a10 00400d00 007fe4ff 000fc200
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc800
+  words:   0c107981 0000003f 0c1e8d00 000e0c00
+  words:   10007223 00000010 00010000 001fc200
+  words:   11017223 00000011 00010001 000fc600
+  words:   12027223 00000012 00010002 000fc200
+  words:   13037223 00000013 00010003 000fc400
+  words:   00007221 00000001 00010000 000fc800
+  words:   02017221 00000003 00010000 000fcc00
+  words:   00007221 00000001 00010000 000fc800
+  words:   00017802 358637bd 00000f00 000fcc00
+  words:   00007823 3c000000 00010001 000fcc00
+  words:   00007308 00000000 00001400 000e0200
+  words:   0800720c 00000004 03f01070 000fd400
+  words:   09017812 00000040 078e3cff 000fc200
+  words:   00ff7355 00000000 00100000 000fc200
+  words:   00007945 00000050 03800000 000fc200
+  words:   00088947 00000000 03800000 001fc200
+  words:   0e027981 0000003f 0c1e8900 000e0400
+  words:   00047947 00000000 03800000 001fc200
+  words:   0e027981 0000043f 0c1e8900 000e0400
+  words:   00007941 00000000 03800000 000fe200
+  words:   00007918 00000000 00000000 000fc200
+  words:   ff037819 00000002 00011e09 000fc800
+  words:   ff0c7819 00000002 00011e01 000fc400
+  words:   07037210 00000003 07ffe0ff 000fc400
+  words:   ff0d7819 00000001 00011e09 000fc400
+  words:   07077210 0000000c 07ffe0ff 000fc400
+  words:   ff107819 00000001 00011e01 000fc400
+  words:   020c7210 0000000d 07ffe0ff 001fc800
+  words:   02027210 00000010 07ffe0ff 000fc200
+  words:   03037819 00000004 00000cff 000fc600
+  words:   0c0c7819 00000002 00000cff 000fc200
+  words:   08107812 0000003f 078ec0ff 000fc400
+  words:   0a037211 00000003 000e10ff 000fc200
+  words:   010d7812 00000003 078ec0ff 000fc200
+  words:   02027819 00000002 00000cff 000fc200
+  words:   0c0c7a10 00400000 07f3e0ff 000fc200
+  words:   100a7811 00000040 000e10ff 000fc200
+  words:   07077819 00000004 00000cff 000fc600
+  words:   02107a10 00400000 07f5e0ff 000fc600
+  words:   0d077211 00000007 000e10ff 000fc200
+  words:   03027a10 00400c00 07f7e0ff 000fc800
+  words:   ff0d7a10 00400100 00ffe4ff 000fc800
+  words:   07127a10 00400c00 07f9e0ff 000fc200
+  words:   ff117a10 00400100 017fe4ff 000fc200
+  words:   0c0c7981 0000003f 0c1e8900 00004200
+  words:   0a037a10 00400800 07fbe0ff 000fc400
+  words:   ff077a10 00400d00 01ffe4ff 000fc400
+  words:   100d7981 0000003f 0c1e8900 00108800
+  words:   00117202 00000007 00000f00 001fc200
+  words:   00107202 00000002 00000f00 000fc800
+  words:   ff0a7a10 00400900 02ffe4ff 000fc400
+  words:   10027981 0000003f 0c1e8900 0000c600
+  words:   ff137a10 00400d00 027fe4ff 000fc200
+  words:   00117202 0000000a 00000f00 001fc200
+  words:   00107202 00000003 00000f00 000fca00
+  words:   12077981 0000003f 0c1e8900 000e0200
+  words:   10037981 0000003f 0c1e8900 000f0c00
+  words:   0b037224 00000003 000e00ff 010fcc00
+  words:   00037306 00000003 00201400 000f0200
+  words:   01017819 00000004 00000cff 000fca00
+  words:   03037820 2f800000 004100ff 010fc200
+  words:   ff017219 00000001 00011e0d 004fc800
+  words:   07077220 00000000 004100ff 001fc200
+  words:   000a7308 00000003 00000400 000e0200
+  words:   01017819 00000010 00000cff 000fc800
+  words:   080d7819 00000004 00000cff 000fc400
+  words:   07017220 00000001 004100ff 000fc800
+  words:   ff077219 0000000d 00011e0c 002fc400
+  words:   02007220 00000000 004100ff 008fc200
+  words:   0900780c 00000040 03f21070 000fc200
+  words:   01017220 0000000a 004100ff 001fc400
+  words:   07027819 00000010 00000cff 000fc600
+  words:   00037308 00000003 00000000 000e0200
+  words:   ff077221 80000001 00010100 000fca00
+  words:   00007220 00000002 004100ff 000fc200
+  words:   07017207 00000001 00800000 000fcc00
+  words:   00007223 00000003 00010001 001fc600
+  words:   00188947 00000000 03800000 000fc200
+  words:   06017224 00000004 000e0008 000fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01027a10 00401000 07f1e0ff 000fda00
+  words:   ff037a10 00401100 007fe4ff 000fcc00
+  words:   02007986 00000000 0c10e93f 0001c400
+  words:   0000794d 00000000 03800000 001fc200
+  words:   0e017981 0000083f 0c1e8900 000e0200
+  words:   0b027224 00000005 000e00ff 000fc200
+  words:   08037210 80000004 07ffe0ff 000fcc00
+  words:   01017210 00000002 07ffe003 001fcc00
+  words:   01017819 00000002 00000cff 000fcc00
+  words:   01027a10 00401400 07f1e0ff 000fda00
+  words:   ff037a10 00401500 007fe4ff 000fcc00
+  words:   02007986 00000000 0c10e93f 0001c400
+  words:   0000794d 00000000 03800000 001fc200
+  Branch registers: 1
+  reads from c[0x1]: 0x0 0x4 0x10 0x14 0x20 0x24 0x30 0x34 0x40 0x44 0x50 0x54 0x60 0x64 
+  reads from c[0x0]: 0x0 
+program pre_att_scores
+  compiled: glslangValidator -V pre_att_scores.comp
+  source: #version 450
+  source: // Causal batched attention scores for prefill (1 <= n <= 64).
+  source: // Writes S[(t * qHeads + h) * most + pos] = dot(Q[t, h], KC[layer, pos, h >> gqaLog2]) / sqrt(128)
+  source: // for 0 <= pos <= basePos + t.
+  source: //
+  source: // Parameters:
+  source: //   p[0]: c = layer * most * kDim
+  source: //   p[1]: most (positions capacity of caches, multiple of 4, <= 8192)
+  source: //   p[2]: kDim = kvHeads * 128
+  source: //   p[3]: qHeads (16 for 0.6B, 32 for 4B)
+  source: //   p[4]: gqaLog2 (1 for 0.6B, 2 for 4B)
+  source: // Launch (n * qHeads * (basePos + n) + 63) / 64 groups of 64.
+  source: // Adjacent threads share (t, h) and walk consecutive key positions pos for coalesced S writes and Q broadcast.
+  source: layout(local_size_x = 64) in;
+  source: layout(set = 0, binding = 0) readonly buffer P { uint p[]; };        // p[0..4] as above
+  source: layout(set = 0, binding = 1) readonly buffer CTRL { uint ctrl[]; };  // ctrl[0]: basePos, ctrl[1]: n
+  source: layout(set = 0, binding = 2) readonly buffer Q { vec4 q[]; };        // in: [n, qHeads * 128]
+  source: layout(set = 0, binding = 3) readonly buffer KC { vec4 kc[]; };      // in: [layer][pos][kDim]
+  source: layout(set = 0, binding = 4) writeonly buffer S { float s[]; };      // out: [n * qHeads, most]
+  source: void main() {
+  source:   uint idx = gl_GlobalInvocationID.x;
+  source:   uint basePos = ctrl[0];
+  source:   uint n = ctrl[1];
+  source:   uint qHeads = p[3];
+  source:   uint pCount = basePos + n;
+  source:   uint th = idx / pCount;
+  source:   if (th >= n * qHeads) return;
+  source:   uint pos = idx - th * pCount;
+  source:   uint t = th / qHeads;
+  source:   if (pos > basePos + t) return;
+  source:   uint h = th - t * qHeads;
+  source:   uint qb = th * 32u;
+  source:   uint kb = ((p[0] + pos * p[2]) >> 2) + (h >> p[4]) * 32u;
+  source:   vec4 a = vec4(0.0);
+  source:   for (uint c = 0u; c < 32u; c++) {
+  source:     a += q[qb + c] * kc[kb + c];
+  source:   }
+  source:   s[th * p[1] + pos] = ((a.x + a.y) + (a.z + a.w)) * 0.08838834764831845;
+  source: }
+  SM: 90
+  Local size: 64 1 1
+  Instruction count: 457
+  Num GPRs: 32
+  SLM size: 0
+  Shared size: 0
+  Control barriers: 0
+  Spills/fills mem: 0/0
+  words:   00007919 00000000 00002500 000e0200
+  words:   00017919 00000000 00002100 000e4200
+  words:   00027a02 00400400 00000f00 000fc200
+  words:   00037a02 00400500 00000f00 000fcc00
+  words:   02027981 0000003f 0c1e8b00 000e8c00
+  words:   02047210 00000003 07ffe0ff 004fcc00
+  words:   00057306 00000004 00201000 000e8c00
+  words:   00057308 00000005 00001000 004e8c00
+  words:   05057820 4f7ffffe 004100ff 004fcc00
+  words:   00057305 00000005 0021d000 000e8c00
+  words:   04067224 00000005 000e00ff 004fcc00
+  words:   ff067210 80000006 07ffe0ff 000fc400
+  words:   00007a10 00000000 07ffe0ff 001fc800
+  words:   05087225 00000006 000e00ff 000fc400
+  words:   00007211 00000001 000e30ff 002fc800
+  words:   05017210 00000009 07ffe0ff 000fcc00
+  words:   00067225 00000001 000e00ff 000fcc00
+  words:   07017224 00000004 000e00ff 000fcc00
+  words:   00017210 80000001 07ffe0ff 000fcc00
+  words:   0100720c 00000004 03f06070 000fca00
+  words:   00087a02 00400000 00000f00 000fc200
+  words:   00097a02 00400100 00000f00 000fc200
+  words:   01057210 80000004 07ffe0ff 000fca00
+  words:   08067981 00000c3f 0c1e8900 000e0200
+  words:   05017207 00000001 00000000 000fcc00
+  words:   0100720c 00000004 03f26070 000fd800
+  words:   ff017807 00000001 04000000 000fc200
+  words:   ff057807 00000001 04800000 000fcc00
+  words:   07017210 00000001 07ffe005 000fc200
+  words:   03037224 00000006 000e00ff 001fcc00
+  words:   0100720c 00000003 03f01070 000fda00
+  words:   0000894d 00000000 03800000 000fc200
+  words:   00037306 00000006 00201000 000e0c00
+  words:   00037308 00000003 00001000 001e0c00
+  words:   03037820 4f7ffffe 004100ff 001fcc00
+  words:   00037305 00000003 0021d000 000e0c00
+  words:   06057224 00000003 000e00ff 001fcc00
+  words:   ff057210 80000005 07ffe0ff 000fcc00
+  words:   030a7225 00000005 000e00ff 000fcc00
+  words:   03037210 0000000b 07ffe0ff 000fcc00
+  words:   010a7225 00000003 000e00ff 000fcc00
+  words:   0b037224 00000006 000e00ff 000fcc00
+  words:   01037210 80000003 07ffe0ff 000fcc00
+  words:   0300720c 00000006 03f06070 000fce00
+  words:   03057210 80000006 07ffe0ff 000fcc00
+  words:   05037207 00000003 00000000 000fcc00
+  words:   0300720c 00000006 03f26070 000fd800
+  words:   ff037807 00000001 04000000 000fc200
+  words:   ff057807 00000001 04800000 000fca00
+  words:   01047224 00000004 000e00ff 000fc200
+  words:   0b037210 00000003 07ffe005 000fca00
+  words:   00007210 80000004 07ffe0ff 000fc200
+  words:   02027210 00000003 07ffe0ff 000fcc00
+  words:   0200720c 00000000 03f06070 000fda00
+  words:   0000894d 00000000 03800000 000fc200
+  words:   03027224 00000006 000e00ff 000fc800
+  words:   08047981 0000003f 0c1e8d00 000e0c00
+  words:   00037224 00000006 000e0004 001fc800
+  words:   08047981 0000103f 0c1e8900 000e0200
+  words:   01027210 80000002 07ffe0ff 000fca00
+  words:   ff037819 00000002 00011e03 000fc200
+  words:   ff027219 00000004 00011e02 001fcc00
+  words:   02027211 00000003 000e28ff 000fc800
+  words:   01037819 00000009 00000cff 000fcc00
+  words:   03067a10 00400800 07f1e0ff 000fda00
+  words:   ff077a10 00400900 007fe4ff 000fc800
+  words:   02037819 00000004 00000cff 000fc400
+  words:   06087981 0000003f 0c1e8d00 00004800
+  words:   03067a10 00400c00 07f1e0ff 001fda00
+  words:   ff077a10 00400d00 007fe4ff 000fc800
+  words:   01037811 00000010 000e48ff 000fc400
+  words:   060c7981 0000003f 0c1e8d00 00008800
+  words:   03067a10 00400800 07f1e0ff 001fda00
+  words:   ff077a10 00400900 007fe4ff 000fc800
+  words:   02037811 00000010 000e20ff 000fc400
+  words:   06107981 0000003f 0c1e8d00 0000c800
+  words:   03067a10 00400c00 07f1e0ff 001fda00
+  words:   ff077a10 00400d00 007fe4ff 000fcc00
+  words:   06147981 0000003f 0c1e8d00 000e0c00
+  words:   10037220 00000014 004100ff 009fcc00
+  words:   08037223 0000000c 00010003 006fc800
+  words:   01087811 00000020 000e48ff 000fcc00
+  words:   08087a10 00400800 07f1e0ff 000fc600
+  words:   11047220 00000015 004100ff 000fc800
+  words:   12067220 00000016 004100ff 000fc200
+  words:   13077220 00000017 004100ff 000fc200
+  words:   09047223 0000000d 00010004 000fc800
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0a067223 0000000e 00010006 000fc200
+  words:   0b077223 0000000f 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000020 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000030 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000030 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000040 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000040 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000050 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000050 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000060 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000060 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000070 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000070 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000080 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000080 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000090 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000090 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 000000a0 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 000000a0 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 000000b0 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 000000b0 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 000000c0 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 000000c0 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 000000d0 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 000000d0 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 000000e0 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 000000e0 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 000000f0 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 000000f0 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000100 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000100 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000110 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000110 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000120 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000120 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000130 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000130 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000140 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000140 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000150 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000150 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000160 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000160 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000170 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000170 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000180 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000180 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 00000190 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 00000190 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 000001a0 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 000001a0 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 000001b0 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 000001b0 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 000001c0 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 000001c0 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 000001d0 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 000001d0 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 000001e0 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc800
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087811 000001e0 000e20ff 001fcc00
+  words:   08087a10 00400c00 07f1e0ff 000fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 00008800
+  words:   01087811 000001f0 000e48ff 001fcc00
+  words:   08087a10 00400800 07f1e0ff 000fd600
+  words:   0c037223 00000010 00010003 006fc200
+  words:   0d047223 00000011 00010004 000fc200
+  words:   ff097a10 00400900 007fe4ff 000fc200
+  words:   0e067223 00000012 00010006 000fc200
+  words:   0f077223 00000013 00010007 000fc400
+  words:   02027811 000001f0 000e20ff 000fc400
+  words:   080c7981 0000003f 0c1e8d00 00004800
+  words:   02087a10 00400c00 07f1e0ff 001fda00
+  words:   ff097a10 00400d00 007fe4ff 000fcc00
+  words:   08107981 0000003f 0c1e8d00 000e0c00
+  words:   0c027223 00000010 00010003 003fc800
+  words:   0d037223 00000011 00010004 000fc800
+  words:   0e047223 00000012 00010006 000fc400
+  words:   01007224 00000005 000e0000 000fc400
+  words:   0f067223 00000013 00010007 000fc400
+  words:   02017221 00000003 00010000 000fc800
+  words:   04027221 00000006 00010000 000fc800
+  words:   00007819 00000002 00000cff 000fc400
+  words:   01017221 00000002 00010000 000fc800
+  words:   00027a10 00401000 07f1e0ff 000fd800
+  words:   01017820 3db504f3 004100ff 000fc200
+  words:   ff037a10 00401100 007fe4ff 000fcc00
+  words:   02007986 00000001 0c10e93f 0001c400
+  words:   0000794d 00000000 03800000 001fc200
+  Branch registers: 0
+  reads from c[0x1]: 0x0 0x4 0x10 0x14 0x20 0x24 0x30 0x34 0x40 0x44 
+  reads from c[0x0]: 0x0 
+program pre_att_softmax
+  compiled: glslangValidator -V pre_att_softmax.comp
+  source: #version 450
+  source: // In-place causal softmax over attention scores S[(t * qHeads + h) * most + 0..basePos+t].
+  source: // One thread per (t, h). Launch (n * qHeads + 63) / 64 groups of 64.
+  source: // Uses vec4 loads/stores and masks tail lanes cleanly so positions >= basePos + t + 1 stay zero and never propagate NaN.
+  source: //
+  source: // Parameters:
+  source: //   p[0]: most (positions capacity of caches, multiple of 4, <= 8192)
+  source: //   p[1]: qHeads (16 for 0.6B, 32 for 4B)
+  source: layout(local_size_x = 64) in;
+  source: layout(set = 0, binding = 0) readonly buffer P { uint p[]; };        // p[0]: most, p[1]: qHeads
+  source: layout(set = 0, binding = 1) readonly buffer CTRL { uint ctrl[]; };  // ctrl[0]: basePos, ctrl[1]: n
+  source: layout(set = 0, binding = 2) buffer S { vec4 s[]; };                 // in/out: [n * qHeads, most]
+  source: void main() {
+  source:   uint th = gl_GlobalInvocationID.x;
+  source:   uint basePos = ctrl[0];
+  source:   uint n = ctrl[1];
+  source:   uint qHeads = p[1];
+  source:   if (th >= n * qHeads) return;
+  source:   uint t = th / qHeads;
+  source:   uint len = basePos + t + 1u;
+  source:   uint nq = (len + 3u) >> 2;
+  source:   uint sb = th * (p[0] >> 2);
+  source: 
+  source:   float m = -3.4028234e38;
+  source:   for (uint pq = 0u; pq < nq; pq++) {
+  source:     bvec4 in_range = lessThan(uvec4(pq << 2) + uvec4(0u, 1u, 2u, 3u), uvec4(len));
+  source:     vec4 sv = mix(vec4(-3.4028234e38), s[sb + pq], in_range);
+  source:     m = max(max(m, max(sv.x, sv.y)), max(sv.z, sv.w));
+  source:   }
+  source: 
+  source:   vec4 den = vec4(0.0);
+  source:   for (uint pq = 0u; pq < nq; pq++) {
+  source:     bvec4 in_range = lessThan(uvec4(pq << 2) + uvec4(0u, 1u, 2u, 3u), uvec4(len));
+  source:     vec4 e = mix(vec4(0.0), exp(s[sb + pq] - m), in_range);
+  source:     s[sb + pq] = e;
+  source:     den += e;
+  source:   }
+  source: 
+  source:   float invDen = 1.0 / ((den.x + den.y) + (den.z + den.w));
+  source:   for (uint pq = 0u; pq < nq; pq++) {
+  source:     s[sb + pq] *= invDen;
+  source:   }
+  source: }
+  SM: 90
+  Local size: 64 1 1
+  Instruction count: 175
+  Num GPRs: 24
+  SLM size: 0
+  Shared size: 0
+  Control barriers: 0
+  Spills/fills mem: 0/0
+  words:   00007919 00000000 00002500 000e0200
+  words:   00017919 00000000 00002100 000e4200
+  words:   00027a02 00400400 00000f00 000fc200
+  words:   00037a02 00400500 00000f00 000fc200
+  words:   00047a02 00400000 00000f00 000fc200
+  words:   00057a02 00400100 00000f00 000fca00
+  words:   02027981 0000003f 0c1e8b00 000e8200
+  words:   04067981 0000043f 0c1e8900 000ec200
+  words:   00007a10 00000000 07ffe0ff 001fcc00
+  words:   00007211 00000001 000e30ff 002fc800
+  words:   03017224 00000006 000e00ff 00cfcc00
+  words:   0000720c 00000001 03f01070 000fda00
+  words:   0000894d 00000000 03800000 000fc200
+  words:   00017306 00000006 00201000 000e0c00
+  words:   00017308 00000001 00001000 001e0c00
+  words:   01017820 4f7ffffe 004100ff 001fcc00
+  words:   00017305 00000001 0021d000 000e0c00
+  words:   06037224 00000001 000e00ff 001fcc00
+  words:   ff037210 80000003 07ffe0ff 000fcc00
+  words:   01087225 00000003 000e00ff 000fcc00
+  words:   01017210 00000009 07ffe0ff 000fcc00
+  words:   00087225 00000001 000e00ff 000fcc00
+  words:   09017224 00000006 000e00ff 000fcc00
+  words:   00017210 80000001 07ffe0ff 000fcc00
+  words:   0100720c 00000006 03f06070 000fce00
+  words:   01037210 80000006 07ffe0ff 000fcc00
+  words:   03017207 00000001 00000000 000fcc00
+  words:   0100720c 00000006 03f26070 000fca00
+  words:   04017981 0000003f 0c1e8900 00004200
+  words:   ff037807 00000001 04000000 000fcc00
+  words:   09037210 00000003 07ffe0ff 000fc200
+  words:   ff047807 00000001 04800000 001fcc00
+  words:   03027210 00000004 07ffe002 000fcc00
+  words:   02037810 00000004 07ffe0ff 000fca00
+  words:   02027810 00000001 07ffe0ff 000fc200
+  words:   ff037819 00000002 00011e03 000fc200
+  words:   ff017819 00000002 00011e01 002fc200
+  words:   00047802 ff7fffff 00000f00 000fc200
+  words:   00ff7355 00000000 00100000 000fc200
+  words:   00007945 00000240 03800000 000fc200
+  words:   00057202 000000ff 00000f00 000fc800
+  words:   01ff7355 00000000 00100000 000fc200
+  words:   00017945 000001d0 03800000 000fc200
+  words:   0500720c 00000003 03f06070 000fda00
+  words:   000c8947 00000000 03800000 000fc200
+  words:   00067802 00000002 00000f00 000fc400
+  words:   00077202 00000004 00000f00 000fc200
+  words:   005c7947 00000000 03800000 000fc200
+  words:   00067224 00000001 000e0005 000fcc00
+  words:   06067819 00000004 00000cff 000fcc00
+  words:   06067a10 00400800 07f1e0ff 000fda00
+  words:   ff077a10 00400900 007fe4ff 000fcc00
+  words:   06087981 0000003f 0c1eed00 00004800
+  words:   05067819 00000002 00000cff 001fc400
+  words:   05077811 00000001 000e10ff 000fc800
+  words:   0600720c 00000002 03f01070 000fc400
+  words:   0700720c 00000002 03f21070 000fc400
+  words:   05067811 00000003 000e10ff 000fc200
+  words:   050c7811 00000002 000e10ff 000fca00
+  words:   0600720c 00000002 03f61070 000fc200
+  words:   0c00720c 00000002 03f41070 000fc600
+  words:   08067807 ff7fffff 00000000 002fc200
+  words:   09077807 ff7fffff 00800000 000fcc00
+  words:   06067209 00000007 07810000 000fc600
+  words:   0a087807 ff7fffff 01000000 000fc200
+  words:   0b077807 ff7fffff 01800000 000fca00
+  words:   04067209 00000006 07810000 000fc200
+  words:   08077209 00000007 07810000 000fcc00
+  words:   06077209 00000007 07810000 000fc600
+  words:   05057810 00000001 07ffe0ff 000fc200
+  words:   00067802 ffffffff 00000f00 000fc800
+  words:   00017941 00000000 03800000 000fe200
+  words:   00007918 00000000 00000000 000fc200
+  words:   0600780c 00000003 03f01070 000fda00
+  words:   00888947 00000004 03800000 000fc200
+  words:   00007941 00000000 03800000 000fe200
+  words:   00007918 00000000 00000000 000fc200
+  words:   00ff7355 00000000 00100000 000fc200
+  words:   00007945 00000380 03800000 000fc200
+  words:   00057202 000000ff 00000f00 000fc200
+  words:   00067202 000000ff 00000f00 000fc200
+  words:   00077202 000000ff 00000f00 000fc200
+  words:   00087202 000000ff 00000f00 000fc200
+  words:   00097202 000000ff 00000f00 000fc200
+  words:   01ff7355 00000000 00100000 000fc200
+  words:   00017945 000002d0 03800000 000fc200
+  words:   0500720c 00000003 03f06070 000fda00
+  words:   00188947 00000000 03800000 000fc200
+  words:   000a7802 00000002 00000f00 000fc200
+  words:   000e7202 00000009 00000f00 000fc200
+  words:   000d7202 00000008 00000f00 000fc200
+  words:   000c7202 00000007 00000f00 000fc200
+  words:   000b7202 00000006 00000f00 000fc200
+  words:   00907947 00000000 03800000 000fc200
+  words:   000a7224 00000001 000e0005 000fcc00
+  words:   0a0a7819 00000004 00000cff 000fcc00
+  words:   0a0a7a10 00400800 07f1e0ff 000fda00
+  words:   ff0b7a10 00400900 007fe4ff 000fcc00
+  words:   0a0c7981 0000003f 0c1eed00 000e0c00
+  words:   0c0c7221 80000004 00010000 001fc200
+  words:   0d0d7221 80000004 00010000 000fc200
+  words:   05107819 00000002 00000cff 000fc200
+  words:   05117811 00000001 000e10ff 000fc200
+  words:   0e0e7221 80000004 00010000 000fc200
+  words:   0f0f7221 80000004 00010000 000fc200
+  words:   0c0c7820 3fb8aa3b 004100ff 000fc200
+  words:   0d0d7820 3fb8aa3b 004100ff 000fc200
+  words:   1000720c 00000002 03f01070 000fc200
+  words:   1100720c 00000002 03f21070 000fc200
+  words:   0e0e7820 3fb8aa3b 004100ff 000fc200
+  words:   0f0f7820 3fb8aa3b 004100ff 000fc200
+  words:   05107811 00000002 000e10ff 000fc200
+  words:   05117811 00000003 000e10ff 000fc200
+  words:   000c7308 0000000c 00000800 000e0200
+  words:   000d7308 0000000d 00000800 000e4200
+  words:   000e7308 0000000e 00000800 000e8200
+  words:   000f7308 0000000f 00000800 000ec200
+  words:   1000720c 00000002 03f41070 000fc200
+  words:   1100720c 00000002 03f61070 000fd400
+  words:   0c107207 000000ff 00000000 001fc200
+  words:   0d117207 000000ff 00800000 002fc200
+  words:   0e127207 000000ff 01000000 004fc200
+  words:   0f137207 000000ff 01800000 008fcc00
+  words:   0a007986 00000010 0c10ed3f 0001c800
+  words:   060b7221 00000010 00010000 001fc200
+  words:   070c7221 00000011 00010000 000fc200
+  words:   080d7221 00000012 00010000 000fc200
+  words:   090e7221 00000013 00010000 000fc200
+  words:   05057810 00000001 07ffe0ff 000fc200
+  words:   000a7802 ffffffff 00000f00 000fc800
+  words:   00017941 00000000 03800000 000fe200
+  words:   00007918 00000000 00000000 000fc200
+  words:   0a00780c 00000003 03f01070 000fda00
+  words:   00888947 00000000 03800000 000fc200
+  words:   00007941 00000000 03800000 000fe200
+  words:   00007918 00000000 00000000 000fc200
+  words:   06027221 00000007 00010000 000fc200
+  words:   08047221 00000009 00010000 000fcc00
+  words:   02027221 00000004 00010000 000fcc00
+  words:   00027308 00000002 00001000 000e0200
+  words:   00ff7355 00000000 00100000 000fc200
+  words:   00007945 00000180 03800000 000fc200
+  words:   00047202 000000ff 00000f00 000fc800
+  words:   01ff7355 00000000 00100000 000fc200
+  words:   00017945 00000110 03800000 000fc200
+  words:   0400720c 00000003 03f06070 000fda00
+  words:   00088947 00000000 03800000 001fc200
+  words:   00057802 00000002 00000f00 000fc600
+  words:   00307947 00000000 03800000 000fc200
+  words:   00057224 00000001 000e0004 000fcc00
+  words:   05057819 00000004 00000cff 000fcc00
+  words:   05067a10 00400800 07f1e0ff 000fda00
+  words:   ff077a10 00400900 007fe4ff 000fcc00
+  words:   06087981 0000003f 0c1eed00 000e0c00
+  words:   080c7220 00000002 004100ff 001fc200
+  words:   090d7220 00000002 004100ff 000fc200
+  words:   0a0e7220 00000002 004100ff 000fc200
+  words:   0b0f7220 00000002 004100ff 000fcc00
+  words:   06007986 0000000c 0c10ed3f 0001c200
+  words:   04047810 00000001 07ffe0ff 000fc200
+  words:   00057802 ffffffff 00000f00 000fc800
+  words:   00017941 00000000 03800000 000fe200
+  words:   00007918 00000000 00000000 000fc200
+  words:   0500780c 00000003 03f01070 000fda00
+  words:   00a88947 fffffffc 0383ffff 001fc200
+  words:   00007941 00000000 03800000 000fe200
+  words:   00007918 00000000 00000000 000fc200
+  words:   0000794d 00000000 03800000 000fc200
+  words:   00097202 0000000e 00000f00 000fc200
+  words:   00087202 0000000d 00000f00 000fc200
+  words:   00077202 0000000c 00000f00 000fc200
+  words:   00067202 0000000b 00000f00 000fc200
+  words:   009c7947 fffffff8 0383ffff 000fc200
+  words:   00047202 00000007 00000f00 000fc200
+  words:   00e87947 fffffff4 0383ffff 000fc200
+  Branch registers: 2
+  reads from c[0x1]: 0x0 0x4 0x10 0x14 0x20 0x24 
+  reads from c[0x0]: 0x0 
+program pre_att_mix
+  compiled: glslangValidator -V pre_att_mix.comp
+  source: #version 450
+  source: // Causal batched attention value mix for prefill (1 <= n <= 64).
+  source: // One thread per (t, h, d) computes ATT[t, h * 128 + d] = sum_{p=0..basePos+t} S[t, h, p] * VC[layer, kvh*128 + d, p].
+  source: // Uses vec4 loads across 4 positions at a time with NaN-safe masking on the tail vec4.
+  source: //
+  source: // Parameters:
+  source: //   p[0]: c = layer * most * kDim
+  source: //   p[1]: most (positions capacity of caches, multiple of 4, <= 8192)
+  source: //   p[2]: qHeads (16 for 0.6B, 32 for 4B)
+  source: //   p[3]: gqaLog2 (1 for 0.6B, 2 for 4B)
+  source: // Launch n * qHeads * 128 / 64 groups of 64.
+  source: layout(local_size_x = 64) in;
+  source: layout(set = 0, binding = 0) readonly buffer P { uint p[]; };        // p[0..3] as above
+  source: layout(set = 0, binding = 1) readonly buffer CTRL { uint ctrl[]; };  // ctrl[0]: basePos, ctrl[1]: n
+  source: layout(set = 0, binding = 2) readonly buffer S { vec4 s[]; };        // in: [n * qHeads, most]
+  source: layout(set = 0, binding = 3) readonly buffer VC { vec4 vc[]; };      // in: [layer][kDim][pos]
+  source: layout(set = 0, binding = 4) writeonly buffer ATT { float att[]; };  // out: [n, qHeads * 128]
+  source: void main() {
+  source:   uint idx = gl_GlobalInvocationID.x;
+  source:   uint basePos = ctrl[0];
+  source:   uint n = ctrl[1];
+  source:   uint qHeads = p[2];
+  source:   uint qDim = qHeads << 7;
+  source:   if (idx >= n * qDim) return;
+  source:   uint t = idx / qDim;
+  source:   uint el = idx - t * qDim;
+  source:   uint h = el >> 7;
+  source:   uint d = el & 127u;
+  source:   uint len = basePos + t + 1u;
+  source:   uint nq = (len + 3u) >> 2;
+  source:   uint most4 = p[1] >> 2;
+  source:   uint sb = (t * qHeads + h) * most4;
+  source:   uint vb = (p[0] + ((h >> p[3]) * 128u + d) * p[1]) >> 2;
+  source: 
+  source:   vec4 acc = vec4(0.0);
+  source:   for (uint pq = 0u; pq < nq; pq++) {
+  source:     bvec4 in_range = lessThan(uvec4(pq << 2) + uvec4(0u, 1u, 2u, 3u), uvec4(len));
+  source:     vec4 wv = mix(vec4(0.0), s[sb + pq], in_range);
+  source:     vec4 vv = mix(vec4(0.0), vc[vb + pq], in_range);
+  source:     acc += wv * vv;
+  source:   }
+  source:   att[idx] = (acc.x + acc.y) + (acc.z + acc.w);
+  source: }
+  SM: 90
+  Local size: 64 1 1
+  Instruction count: 122
+  Num GPRs: 32
+  SLM size: 0
+  Shared size: 0
+  Control barriers: 0
+  Spills/fills mem: 0/0
+  words:   00007919 00000000 00002500 000e0200
+  words:   00017919 00000000 00002100 000e4200
+  words:   00027a02 00400400 00000f00 000fc200
+  words:   00037a02 00400500 00000f00 000fc200
+  words:   00047a02 00400000 00000f00 000fc200
+  words:   00057a02 00400100 00000f00 000fca00
+  words:   02027981 0000003f 0c1e8b00 000e8200
+  words:   04067981 0000083f 0c1e8900 000ec400
+  words:   00007a10 00000000 07ffe0ff 001fc800
+  words:   06077819 00000007 00000cff 008fc400
+  words:   00007211 00000001 000e30ff 002fc800
+  words:   03017224 00000007 000e00ff 004fcc00
+  words:   0000720c 00000001 03f01070 000fda00
+  words:   0000894d 00000000 03800000 000fc200
+  words:   00017306 00000007 00201000 000e0c00
+  words:   00017308 00000001 00001000 001e0c00
+  words:   01017820 4f7ffffe 004100ff 001fcc00
+  words:   00017305 00000001 0021d000 000e0c00
+  words:   07037224 00000001 000e00ff 001fcc00
+  words:   ff037210 80000003 07ffe0ff 000fcc00
+  words:   01087225 00000003 000e00ff 000fcc00
+  words:   01017210 00000009 07ffe0ff 000fcc00
+  words:   00087225 00000001 000e00ff 000fcc00
+  words:   09017224 00000007 000e00ff 000fcc00
+  words:   00017210 80000001 07ffe0ff 000fcc00
+  words:   0100720c 00000007 03f06070 000fce00
+  words:   01037210 80000007 07ffe0ff 000fcc00
+  words:   03017207 00000001 00000000 000fcc00
+  words:   0100720c 00000007 03f26070 000fd000
+  words:   040a7981 0000003f 0c1e8b00 00004200
+  words:   04017981 00000c3f 0c1e8900 0004c600
+  words:   ff037807 00000001 04000000 000fc200
+  words:   ff047807 00000001 04800000 005fcc00
+  words:   09037210 00000003 07ffe004 000fcc00
+  words:   03047224 00000007 000e00ff 000fcc00
+  words:   00047210 80000004 07ffe0ff 000fcc00
+  words:   ff057819 00000007 00011e04 000fca00
+  words:   04047812 0000007f 078ec0ff 000fc200
+  words:   ff017219 00000001 00011e05 008fcc00
+  words:   01017211 00000004 000e38ff 000fc800
+  words:   02047810 00000004 07ffe003 000fc600
+  words:   01017224 0000000b 000e000a 002fc200
+  words:   02027810 00000001 07ffe003 000fc400
+  words:   ff047819 00000002 00011e04 000fc200
+  words:   ff077819 00000002 00011e0b 000fc200
+  words:   03037224 00000006 000e0005 000fc200
+  words:   ff017819 00000002 00011e01 000fc200
+  words:   00ff7355 00000000 00100000 000fc200
+  words:   00007945 00000390 03800000 000fc200
+  words:   00057202 000000ff 00000f00 000fc200
+  words:   00067202 000000ff 00000f00 000fc200
+  words:   00087202 000000ff 00000f00 000fc200
+  words:   00097202 000000ff 00000f00 000fc200
+  words:   000a7202 000000ff 00000f00 000fc200
+  words:   01ff7355 00000000 00100000 000fc200
+  words:   00017945 000002e0 03800000 000fc200
+  words:   0500720c 00000004 03f06070 000fda00
+  words:   002c8947 00000000 03800000 000fc200
+  words:   000b7802 00000002 00000f00 000fc800
+  words:   000c7202 00000006 00000f00 000fc400
+  words:   001d7202 0000000b 00000f00 000fc400
+  words:   000d7202 00000008 00000f00 000fc400
+  words:   000b7202 0000000c 00000f00 000fc400
+  words:   000e7202 00000009 00000f00 000fc400
+  words:   000c7202 0000000d 00000f00 000fc800
+  words:   000d7202 0000000e 00000f00 000fc600
+  words:   000f7202 0000000a 00000f00 000fc200
+  words:   000e7202 0000001d 00000f00 000fc600
+  words:   00807947 00000000 03800000 000fc200
+  words:   030b7224 00000007 000e0005 000fc200
+  words:   010c7210 00000005 07ffe0ff 000fca00
+  words:   0b0b7819 00000004 00000cff 000fc200
+  words:   0c0c7819 00000004 00000cff 000fca00
+  words:   0b0e7a10 00400800 07f1e0ff 000fc200
+  words:   0c0c7a10 00400c00 07f3e0ff 000fd800
+  words:   ff0f7a10 00400900 007fe4ff 000fc200
+  words:   ff0d7a10 00400d00 00ffe4ff 000fca00
+  words:   0e107981 0000003f 0c1e8d00 00004200
+  words:   0c147981 0000003f 0c1e8d00 0004c600
+  words:   050b7819 00000002 00000cff 000fc200
+  words:   050d7811 00000002 000e10ff 004fc400
+  words:   050c7811 00000001 000e10ff 000fc400
+  words:   050e7811 00000003 000e10ff 001fc200
+  words:   0b00720c 00000002 03f01070 000fc200
+  words:   0d00720c 00000002 03f41070 000fc400
+  words:   0c00720c 00000002 03f21070 000fc400
+  words:   0e00720c 00000002 03f61070 000fd000
+  words:   100b7207 000000ff 00000000 002fc200
+  words:   120d7207 000000ff 01000000 000fc200
+  words:   140f7207 000000ff 00000000 008fc200
+  words:   110c7207 000000ff 00800000 000fc200
+  words:   15107207 000000ff 00800000 000fc200
+  words:   130e7207 000000ff 01800000 000fc200
+  words:   17127207 000000ff 01800000 000fc200
+  words:   16117207 000000ff 01000000 000fc200
+  words:   0b0b7223 0000000f 00010006 000fc800
+  words:   0e0f7223 00000012 0001000a 000fc200
+  words:   0c0c7223 00000010 00010008 000fc200
+  words:   0d0d7223 00000011 00010009 000fc200
+  words:   05057810 00000001 07ffe0ff 000fc200
+  words:   000e7802 ffffffff 00000f00 000fc800
+  words:   00017941 00000000 03800000 000fe200
+  words:   00007918 00000000 00000000 000fc200
+  words:   0e00780c 00000003 03f01070 000fda00
+  words:   00308947 00000000 03800000 000fc200
+  words:   00007941 00000000 03800000 000fe200
+  words:   00007918 00000000 00000000 000fc200
+  words:   00007819 00000002 00000cff 000fcc00
+  words:   00007a10 00401000 07f1e0ff 000fd600
+  words:   06017221 00000008 00010000 000fc200
+  words:   09027221 0000000a 00010000 000fc200
+  words:   ff037a10 00401100 007fe4ff 000fca00
+  words:   01017221 00000002 00010000 000fc200
+  words:   00057202 00000003 00000f00 000fc200
+  words:   00047202 00000000 00000f00 000fcc00
+  words:   04007986 00000001 0c10e93f 0001c400
+  words:   0000794d 00000000 03800000 001fc200
+  words:   000a7202 0000000f 00000f00 000fc200
+  words:   00097202 0000000d 00000f00 000fc200
+  words:   00087202 0000000c 00000f00 000fc200
+  words:   00067202 0000000b 00000f00 000fc200
+  words:   00f07947 fffffff8 0383ffff 000fc200
+  Branch registers: 2
+  reads from c[0x1]: 0x0 0x4 0x10 0x14 0x20 0x24 0x30 0x34 0x40 0x44 
+  reads from c[0x0]: 0x0 
+program pre_x_add
+  compiled: glslangValidator -V pre_x_add.comp
+  source: #version 450
+  source: // Batched residual add: X[t, i] += TMP[t, i], one thread per vec4.
+  source: // Launch n * (hidden / 4) / 64 groups of 64.
+  source: layout(local_size_x = 64) in;
+  source: layout(set = 0, binding = 0) readonly buffer P { uint p[]; };        // p[0]: hidden / 4
+  source: layout(set = 0, binding = 1) readonly buffer CTRL { uint ctrl[]; };  // ctrl[1]: n
+  source: layout(set = 0, binding = 2) readonly buffer TMP { vec4 tmp[]; };    // in: [n, hidden]
+  source: layout(set = 0, binding = 3) buffer X { vec4 x[]; };                 // in/out: [n, hidden]
+  source: void main() {
+  source:   uint idx = gl_GlobalInvocationID.x;
+  source:   if (idx >= ctrl[1] * p[0]) return;
+  source:   x[idx] += tmp[idx];
+  source: }
+  SM: 90
+  Local size: 64 1 1
+  Instruction count: 26
+  Num GPRs: 24
+  SLM size: 0
+  Shared size: 0
+  Control barriers: 0
+  Spills/fills mem: 0/0
+  words:   00007919 00000000 00002500 000e0200
+  words:   00017919 00000000 00002100 000e4200
+  words:   00027a02 00400400 00000f00 000fc200
+  words:   00037a02 00400500 00000f00 000fc600
+  words:   00047a02 00400000 00000f00 000fc200
+  words:   00057a02 00400100 00000f00 000fc400
+  words:   02027981 0000043f 0c1e8900 0004c800
+  words:   04037981 0000003f 0c1e8900 004e8200
+  words:   00007a10 00000000 07ffe0ff 001fcc00
+  words:   00007211 00000001 000e30ff 002fc800
+  words:   02017224 00000003 000e00ff 00cfcc00
+  words:   0000720c 00000001 03f01070 000fda00
+  words:   0000894d 00000000 03800000 000fc200
+  words:   00007819 00000004 00000cff 000fcc00
+  words:   00027a10 00400800 07f1e0ff 000fc800
+  words:   00007a10 00400c00 07f3e0ff 000fd800
+  words:   ff037a10 00400900 007fe4ff 000fc200
+  words:   ff017a10 00400d00 00ffe4ff 000fca00
+  words:   02047981 0000003f 0c1e8d00 000e0200
+  words:   00087981 0000003f 0c1eed00 000e4c00
+  words:   080c7221 00000004 00010000 003fc200
+  words:   090d7221 00000005 00010000 000fc200
+  words:   0a0e7221 00000006 00010000 000fc200
+  words:   0b0f7221 00000007 00010000 000fcc00
+  words:   00007986 0000000c 0c10ed3f 0001c400
+  words:   0000794d 00000000 03800000 001fc200
+  Branch registers: 0
+  reads from c[0x1]: 0x0 0x4 0x10 0x14 0x20 0x24 0x30 0x34 
+  reads from c[0x0]: 0x0 
+program pre_silu
+  compiled: glslangValidator -V pre_silu.comp
+  source: #version 450
+  source: // Batched SiLU-gated MLP activation: H[t, j] = silu(GATEUP[t, j]) * GATEUP[t, mlp + j], one thread per vec4.
+  source: // Launch n * (mlp / 4) / 64 groups of 64 (mlp / 4 is 768 for 0.6B and 2432 for 4B, both multiples of 64).
+  source: layout(local_size_x = 64) in;
+  source: layout(set = 0, binding = 0) readonly buffer P { uint p[]; };            // p[0]: mlp / 4
+  source: layout(set = 0, binding = 1) readonly buffer CTRL { uint ctrl[]; };      // ctrl[1]: n
+  source: layout(set = 0, binding = 2) readonly buffer GATEUP { vec4 gateup[]; };  // in: [n, 2 * mlp]
+  source: layout(set = 0, binding = 3) writeonly buffer H { vec4 h[]; };           // out: [n, mlp]
+  source: void main() {
+  source:   uint idx = gl_GlobalInvocationID.x;
+  source:   uint mlp4 = p[0];
+  source:   if (idx >= ctrl[1] * mlp4) return;
+  source:   uint t = idx / mlp4;
+  source:   uint j = idx - t * mlp4;
+  source:   uint gb = t * (mlp4 << 1);
+  source:   vec4 g = gateup[gb + j];
+  source:   vec4 u = gateup[gb + mlp4 + j];
+  source:   h[idx] = (g / (vec4(1.0) + exp(-g))) * u;
+  source: }
+  SM: 90
+  Local size: 64 1 1
+  Instruction count: 76
+  Num GPRs: 24
+  SLM size: 0
+  Shared size: 0
+  Control barriers: 0
+  Spills/fills mem: 0/0
+  words:   00007919 00000000 00002500 000e0200
+  words:   00017919 00000000 00002100 000e4200
+  words:   00027a02 00400000 00000f00 000fc200
+  words:   00037a02 00400100 00000f00 000fc600
+  words:   00047a02 00400400 00000f00 000fc200
+  words:   00057a02 00400500 00000f00 000fc400
+  words:   02027981 0000003f 0c1e8900 0004c800
+  words:   04037981 0000043f 0c1e8900 004e8200
+  words:   00007a10 00000000 07ffe0ff 001fcc00
+  words:   00007211 00000001 000e30ff 002fc800
+  words:   03017224 00000002 000e00ff 00cfcc00
+  words:   0000720c 00000001 03f01070 000fda00
+  words:   0000894d 00000000 03800000 000fc200
+  words:   00017306 00000002 00201000 000e0c00
+  words:   00017308 00000001 00001000 001e0c00
+  words:   01017820 4f7ffffe 004100ff 001fcc00
+  words:   00017305 00000001 0021d000 000e0c00
+  words:   02037224 00000001 000e00ff 001fcc00
+  words:   ff037210 80000003 07ffe0ff 000fcc00
+  words:   01047225 00000003 000e00ff 000fcc00
+  words:   01017210 00000005 07ffe0ff 000fcc00
+  words:   00047225 00000001 000e00ff 000fcc00
+  words:   05017224 00000002 000e00ff 000fcc00
+  words:   00017210 80000001 07ffe0ff 000fcc00
+  words:   0100720c 00000002 03f06070 000fce00
+  words:   01037210 80000002 07ffe0ff 000fcc00
+  words:   03017207 00000001 00000000 000fcc00
+  words:   0100720c 00000002 03f26070 000fd800
+  words:   ff017807 00000001 04000000 000fc200
+  words:   ff037807 00000001 04800000 000fcc00
+  words:   05017210 00000001 07ffe003 000fcc00
+  words:   01037224 00000002 000e00ff 000fc200
+  words:   02047819 00000001 00000cff 000fca00
+  words:   00037210 80000003 07ffe0ff 000fc200
+  words:   01017224 00000004 000e00ff 000fcc00
+  words:   01047210 00000003 07ffe0ff 000fcc00
+  words:   04047819 00000004 00000cff 000fcc00
+  words:   04047a10 00400800 07f1e0ff 000fda00
+  words:   ff057a10 00400900 007fe4ff 000fcc00
+  words:   04087981 0000003f 0c1e8d00 000e0200
+  words:   01017210 00000002 07ffe003 000fcc00
+  words:   01017819 00000004 00000cff 000fcc00
+  words:   01027a10 00400800 07f1e0ff 000fca00
+  words:   08017820 3fb8aa3b 004101ff 001fca00
+  words:   09037820 3fb8aa3b 004101ff 000fc200
+  words:   00017308 00000001 00000800 000e0200
+  words:   0a047820 3fb8aa3b 004101ff 000fc200
+  words:   ff077a10 00400900 007fe4ff 000fc600
+  words:   00037308 00000003 00000800 000e4200
+  words:   0b057820 3fb8aa3b 004101ff 000fc200
+  words:   00047308 00000004 00000800 000e8200
+  words:   00117202 00000007 00000f00 000fc200
+  words:   00107202 00000002 00000f00 000fc800
+  words:   00057308 00000005 00000800 000ec200
+  words:   01017421 3f800000 000100ff 001fc200
+  words:   100c7981 0000003f 0c1e8d00 000e0200
+  words:   03027421 3f800000 000100ff 002fc800
+  words:   00017308 00000001 00001000 000e4200
+  words:   04037421 3f800000 000100ff 004fc200
+  words:   00027308 00000002 00001000 000e8200
+  words:   00007819 00000004 00000cff 000fc600
+  words:   05047421 3f800000 000100ff 008fc400
+  words:   00037308 00000003 00001000 000ec200
+  words:   00067a10 00400c00 07f1e0ff 000fc600
+  words:   00047308 00000004 00001000 000f0200
+  words:   08007220 00000001 004100ff 002fc800
+  words:   09017220 00000002 004100ff 004fc800
+  words:   0a027220 00000003 004100ff 008fc800
+  words:   0b037220 00000004 004100ff 010fc600
+  words:   00087220 0000000c 004100ff 001fc200
+  words:   01097220 0000000d 004100ff 000fc200
+  words:   020a7220 0000000e 004100ff 000fc200
+  words:   030b7220 0000000f 004100ff 000fc200
+  words:   ff077a10 00400d00 007fe4ff 000fcc00
+  words:   06007986 00000008 0c10ed3f 0001c400
+  words:   0000794d 00000000 03800000 001fc200
+  Branch registers: 0
+  reads from c[0x1]: 0x0 0x4 0x10 0x14 0x20 0x24 0x30 0x34 
+  reads from c[0x0]: 0x0 
+c9fd3120489a590314d2d15469622edcd15ba9be

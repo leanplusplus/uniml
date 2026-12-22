@@ -1,0 +1,30 @@
+device: NVIDIA H100 NVL (NVK GH100)
+weights: 1192431616 bytes loaded in 350 ms
+prompt: 23 tokens
+ids: 785 12884
+prompt: 22 tokens before the last in 76963 ms: 0.3 tokens/second
+generated: 2 tokens in 3470 ms: 0.6 tokens/second
+on the prompt's 23 positions, differences adding up along the run:
+  launch: output                     launches largest diff largest value  where
+  embed: x                                 23            0         0.112  layer 0, position 0
+  embed, x_add: x times gains (*)        1311            0      1.21e+05  layer 0, position 0
+  matvec_n: 32 sums of squares (*)       1311       0.0625      6.65e+07  layer 3, position 0
+  matvec: parts of each row (*)          2599     0.000122      1.96e+03  layer 27, position 0
+  first norm, from the two above          644     0.000366           326  layer 26, position 21
+  sum_norm: q, k, v                       644     0.000301           133  layer 26, position 17
+  qk_rope: q and the key cache            644     0.000336           518  layer 0, position 21
+  att_scores: scores                      644     6.68e-05          47.2  layer 1, position 15
+  att_mix: chunks, joined here            644      0.00017          37.3  layer 25, position 17
+  att_join: att                           644      0.00017          37.3  layer 25, position 17
+  x_add after o_proj: x                   644      0.00146      8.16e+03  layer 27, position 0
+  second norm, as the first               644     0.000248           487  layer 27, position 17
+  silu: h                                 644      0.00146      4.21e+03  layer 2, position 0
+  x_add after down_proj: x                644      0.00342      8.16e+03  layer 27, position 0
+  final norm, as the first                 23     0.000158            79  layer 0, position 17
+  sum_norm: logits                         23     9.13e-05          36.5  layer 0, position 17
+  amax1: best of each 64 (*)               23            -             -  0 wrong
+  amax2: best of each 4096 (*)             23            -             -  0 wrong
+  amax2: token                             23            -             -  0 wrong
+  (*) against the same thing done on the processor from the card's inputs, for matvec's parts every 4099-th. The rest: against PyTorch.
+against the bf16 reference: the first 2 of 2 generated ids are the same
+against PyTorch in 32-bit floats: the first 2 of 2 generated ids are the same

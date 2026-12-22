@@ -1,0 +1,29 @@
+#version 450
+// Applies RMSNorm gains and per-token scale: XN[t, i] = X[t, i] * gain[i] * scale[t].
+// One thread handles 4 elements (vec4). Launch n * (hidden / 4) / 64 groups of 64
+// (hidden / 4 is 256 for 0.6B and 640 for 4B, both multiples of 64).
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };        // layer weights base (wLayer l)
+layout(set = 0, binding = 1) readonly buffer P { uint p[]; };        // p[0]: gain word offset (even), p[1]: hidden / 4
+layout(set = 0, binding = 2) readonly buffer CTRL { uint ctrl[]; };  // ctrl[1]: n
+layout(set = 0, binding = 3) readonly buffer SCALE { float sc[]; };  // in: [64]
+layout(set = 0, binding = 4) readonly buffer X { vec4 x[]; };        // in: [n, hidden]
+layout(set = 0, binding = 5) writeonly buffer XN { vec4 xn[]; };     // out: [n, hidden]
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint n4 = p[1];
+  uint n = ctrl[1];
+  if (idx >= n * n4) return;
+  uint t = idx / n4;
+  uint c = idx - t * n4;
+  uint goff = p[0] + (c << 1);
+  uint u0 = w[goff];
+  uint u1 = w[goff + 1u];
+  vec4 gain = vec4(
+    uintBitsToFloat(u0 << 16),
+    uintBitsToFloat(u0 & 0xffff0000u),
+    uintBitsToFloat(u1 << 16),
+    uintBitsToFloat(u1 & 0xffff0000u)
+  );
+  xn[idx] = x[idx] * gain * sc[t];
+}

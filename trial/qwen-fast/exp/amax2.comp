@@ -1,0 +1,30 @@
+#version 450
+// Later levels of the token pick, a variant for bench.c. Thread j takes entries 64 j .. 64 j + 63
+// of the level before and writes the largest and its row. p[0]: entries coming in. p[1]: threads
+// that write. Threads with no entries write the lowest float.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };
+layout(set = 0, binding = 1) readonly buffer BV { float bv[]; };
+layout(set = 0, binding = 2) readonly buffer BI { uint bi[]; };
+layout(set = 0, binding = 3) writeonly buffer BV2 { float bv2[]; };
+layout(set = 0, binding = 4) writeonly buffer BI2 { uint bi2[]; };
+void main() {
+  uint j = gl_GlobalInvocationID.x;
+  float best = -3.4028234e38;
+  uint at = 0u;
+  if (j * 64u < p[0]) {
+    for (uint k = 0u; k < 16u; k++) {
+      uint i = ((j * 16u + k) & 0xffffffu) << 2;
+      vec4 v = vec4(bv[i], bv[i + 1u], bv[i + 2u], bv[i + 3u]);
+      uvec4 ix = uvec4(bi[i], bi[i + 1u], bi[i + 2u], bi[i + 3u]);
+      if (v.x > best) { best = v.x; at = ix.x; }
+      if (v.y > best) { best = v.y; at = ix.y; }
+      if (v.z > best) { best = v.z; at = ix.z; }
+      if (v.w > best) { best = v.w; at = ix.w; }
+    }
+  }
+  if (j < p[1]) {
+    bv2[j] = best;
+    bi2[j] = at;
+  }
+}

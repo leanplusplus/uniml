@@ -1,0 +1,31 @@
+#version 450
+// Finishes a matvec_o or matvec_d launch into the hidden state: the residual add. For row r it
+// adds up the 32 partial sums, adds that to x[r], and writes the new x[r] times the gain of the
+// norm that comes next, which is what the next matvec reads.
+// One thread for each row: launch hidden / 64 groups of 64.
+#ifdef NARROW
+#define F4 float
+#define LDF(a, i) vec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#else
+#define F4 vec4
+#define LDF(a, i) a[i]
+#endif
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };     // the flat weights file
+layout(set = 0, binding = 1) readonly buffer P { uint p[]; };     // p[0]: word offset of the next norm's gains
+layout(set = 0, binding = 2) readonly buffer PART { F4 part[]; }; // in: 32 values for each row
+layout(set = 0, binding = 3) buffer X { float x[]; };             // in and out: the hidden state
+layout(set = 0, binding = 4) writeonly buffer XG { float xg[]; }; // out: the hidden state times the gains
+void main() {
+  uint r = gl_GlobalInvocationID.x;
+  vec4 a = vec4(0.0), b = vec4(0.0);
+  for (uint k = 0u; k < 8u; k += 2u) {
+    a += LDF(part, 8u * r + k);
+    b += LDF(part, 8u * r + k + 1u);
+  }
+  a += b;
+  float v = x[r] + ((a.x + a.y) + (a.z + a.w));
+  uint u = w[p[0] + (r >> 1)];
+  x[r] = v;
+  xg[r] = v * uintBitsToFloat((u >> ((r & 1u) * 16u)) << 16);
+}

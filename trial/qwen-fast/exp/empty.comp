@@ -1,0 +1,7 @@
+#version 450
+// A launch that does almost nothing, to time what a launch costs by itself.
+layout(local_size_x = LOCAL) in;
+layout(set = 0, binding = 0) writeonly buffer X { float x[]; };
+void main() {
+  if (gl_GlobalInvocationID.x == 0u) x[0] = 1.0;
+}

@@ -1,0 +1,42 @@
+#version 450
+// A matvec variant for bench.c in which a thread does the same part of TWO rows, so that it
+// loads the vector's values once for both. Macros as in mv.comp (WIDE 0 or 2). Thread t is part
+// t % PARTS of rows 2 (t / PARTS) and the next. Launch rows / 2 * PARTS / LOCAL groups.
+layout(local_size_x = LOCAL) in;
+#if WIDE == 2
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w[]; };
+layout(set = 0, binding = 2) readonly buffer X { vec4 x[]; };
+#define LDU(a, i) a[i]
+#define LDF(a, i) a[i]
+#else
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 2) readonly buffer X { float x[]; };
+#define LDU(a, i) uvec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#define LDF(a, i) vec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#endif
+layout(set = 0, binding = 1) readonly buffer P { uint p[]; };
+layout(set = 0, binding = 3) writeonly buffer PART { float part[]; };
+
+float lo(uint u) { return uintBitsToFloat(u << 16); }
+float hi(uint u) { return uintBitsToFloat(u & 0xffff0000u); }
+
+void main() {
+  uint t = gl_GlobalInvocationID.x;
+  uint s = t % uint(PARTS), r = 2u * (t / uint(PARTS));
+  uint qb = (p[0] >> 2) + r * uint(QUADS) + s;
+  vec4 a = vec4(0.0), b = vec4(0.0), c = vec4(0.0), d = vec4(0.0);
+  for (uint k = 0u; k < uint(QUADS / PARTS); k++) {
+    uint col = s + k * uint(PARTS);
+    vec4 xa = LDF(x, 2u * col), xb = LDF(x, 2u * col + 1u);
+    uvec4 u = LDU(w, qb + k * uint(PARTS));
+    uvec4 u2 = LDU(w, qb + uint(QUADS) + k * uint(PARTS));
+    a += vec4(lo(u.x), hi(u.x), lo(u.y), hi(u.y)) * xa;
+    b += vec4(lo(u.z), hi(u.z), lo(u.w), hi(u.w)) * xb;
+    c += vec4(lo(u2.x), hi(u2.x), lo(u2.y), hi(u2.y)) * xa;
+    d += vec4(lo(u2.z), hi(u2.z), lo(u2.w), hi(u2.w)) * xb;
+  }
+  a += b;
+  c += d;
+  part[r * uint(PARTS) + s] = (a.x + a.y) + (a.z + a.w);
+  part[(r + 1u) * uint(PARTS) + s] = (c.x + c.y) + (c.z + c.w);
+}

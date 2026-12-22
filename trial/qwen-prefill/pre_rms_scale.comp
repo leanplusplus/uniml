@@ -1,0 +1,21 @@
+#version 450
+// Per-token RMSNorm inverse scale for batched prefill (1 <= n <= 64).
+// Thread t computes scale[t] = inversesqrt(mean(X[t, :]^2) + 1e-6) for t < n.
+// Launch 1 group of 64.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };         // p[0]: hidden / 4, p[1]: bits of 1.0 / hidden
+layout(set = 0, binding = 1) readonly buffer CTRL { uint ctrl[]; };   // ctrl[1]: n
+layout(set = 0, binding = 2) readonly buffer X { vec4 x[]; };         // in: [n, hidden]
+layout(set = 0, binding = 3) writeonly buffer SCALE { float sc[]; };  // out: [64]
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  if (t >= ctrl[1]) return;
+  uint n4 = p[0];
+  uint base = t * n4;
+  vec4 e = vec4(0.0);
+  for (uint c = 0u; c < n4; c++) {
+    vec4 v = x[base + c];
+    e += v * v;
+  }
+  sc[t] = inversesqrt(((e.x + e.y) + (e.z + e.w)) * uintBitsToFloat(p[1]) + 1e-6);
+}

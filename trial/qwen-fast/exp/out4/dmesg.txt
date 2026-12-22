@@ -1,0 +1,3 @@
+[  250.880827] nouveau 0000:01:00.0: gsp: rpc fn:10 len:0x30/0x10
+[  250.880830] nouveau 0000:01:00.0: gsp: cmdq: wptr 57
+[  250.880977] nouveau 0000:01:00.0: gsp:msg fn:10 len:0x30/0x10 res:0x0 resp:0x0

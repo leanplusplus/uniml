@@ -1,0 +1,39 @@
+#version 450
+// The softmax over the scores and the weighted sum of cached values:
+// a[h * 128 + d] = sum over t of softmax(s[., h])[t] * v[position t, head h / 2][d], t = 0..pos.
+// 2048 threads: 32 groups of 64. Each thread does the softmax of its head for itself: one pass
+// for the largest score, one for the sums. Both passes take four positions a turn, because a
+// fetch takes long and the card can wait for several at once. What is left over when the number
+// of positions is not a multiple of four is done one at a time.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };     // p[0]: this layer's first element in the caches
+layout(set = 0, binding = 1) readonly buffer G { uint g[]; };     // g[0]: pos
+layout(set = 0, binding = 2) readonly buffer S { float s[]; };    // in, 16 scores for each position
+layout(set = 0, binding = 3) readonly buffer VC { float vc[]; };  // the value cache
+layout(set = 0, binding = 4) writeonly buffer A { float a[]; };   // out, 2048
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  uint h = i >> 7, d = i & 127u;
+  uint n = g[0] + 1u;                  // positions to attend to
+  uint n4 = n & ~3u;                   // as many of them as go four at a time
+  float m = s[h];
+  for (uint t = 0u; t < n4; t += 4u)
+    m = max(max(m, max(s[t * 16u + h], s[t * 16u + 16u + h])), max(s[t * 16u + 32u + h], s[t * 16u + 48u + h]));
+  for (uint t = n4; t < n; t++) m = max(m, s[t * 16u + h]);
+  uint vb = p[0] + (h >> 1) * 128u + d;
+  float den0 = 0.0, den1 = 0.0, num0 = 0.0, num1 = 0.0;
+  for (uint t = 0u; t < n4; t += 4u) {
+    float e0 = exp(s[t * 16u + h] - m), e1 = exp(s[t * 16u + 16u + h] - m);
+    float e2 = exp(s[t * 16u + 32u + h] - m), e3 = exp(s[t * 16u + 48u + h] - m);
+    den0 += e0 + e2;
+    den1 += e1 + e3;
+    num0 += e0 * vc[vb + t * 1024u] + e2 * vc[vb + t * 1024u + 2048u];
+    num1 += e1 * vc[vb + t * 1024u + 1024u] + e3 * vc[vb + t * 1024u + 3072u];
+  }
+  for (uint t = n4; t < n; t++) {
+    float e = exp(s[t * 16u + h] - m);
+    den0 += e;
+    num0 += e * vc[vb + t * 1024u];
+  }
+  a[i] = (num0 + num1) / (den0 + den1);
+}

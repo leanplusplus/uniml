@@ -1,0 +1,43 @@
+#version 450
+// In-place causal softmax over attention scores S[(t * qHeads + h) * most + 0..basePos+t].
+// One thread per (t, h). Launch (n * qHeads + 63) / 64 groups of 64.
+// Uses vec4 loads/stores and masks tail lanes cleanly so positions >= basePos + t + 1 stay zero and never propagate NaN.
+//
+// Parameters:
+//   p[0]: most (positions capacity of caches, multiple of 4, <= 8192)
+//   p[1]: qHeads (16 for 0.6B, 32 for 4B)
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };        // p[0]: most, p[1]: qHeads
+layout(set = 0, binding = 1) readonly buffer CTRL { uint ctrl[]; };  // ctrl[0]: basePos, ctrl[1]: n
+layout(set = 0, binding = 2) buffer S { vec4 s[]; };                 // in/out: [n * qHeads, most]
+void main() {
+  uint th = gl_GlobalInvocationID.x;
+  uint basePos = ctrl[0];
+  uint n = ctrl[1];
+  uint qHeads = p[1];
+  if (th >= n * qHeads) return;
+  uint t = th / qHeads;
+  uint len = basePos + t + 1u;
+  uint nq = (len + 3u) >> 2;
+  uint sb = th * (p[0] >> 2);
+
+  float m = -3.4028234e38;
+  for (uint pq = 0u; pq < nq; pq++) {
+    bvec4 in_range = lessThan(uvec4(pq << 2) + uvec4(0u, 1u, 2u, 3u), uvec4(len));
+    vec4 sv = mix(vec4(-3.4028234e38), s[sb + pq], in_range);
+    m = max(max(m, max(sv.x, sv.y)), max(sv.z, sv.w));
+  }
+
+  vec4 den = vec4(0.0);
+  for (uint pq = 0u; pq < nq; pq++) {
+    bvec4 in_range = lessThan(uvec4(pq << 2) + uvec4(0u, 1u, 2u, 3u), uvec4(len));
+    vec4 e = mix(vec4(0.0), exp(s[sb + pq] - m), in_range);
+    s[sb + pq] = e;
+    den += e;
+  }
+
+  float invDen = 1.0 / ((den.x + den.y) + (den.z + den.w));
+  for (uint pq = 0u; pq < nq; pq++) {
+    s[sb + pq] *= invDen;
+  }
+}

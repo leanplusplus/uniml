@@ -1,0 +1,60 @@
+#version 450
+// The softmax over the scores and the weighted sum of cached values:
+// att[h * 128 + d] = sum over t of softmax(score(., h))[t] * v[position t, value head of h][d],
+// for t = 0..pos. One thread for each value of the result: launch (heads * 128) / 64 groups of 64.
+// Each thread does the softmax of its head for itself: one pass for the largest score, one for
+// the sums. Both passes take four positions in a load, because scores and values are both kept
+// with the positions of one head or element side by side. What is left over when the number of
+// positions is not a multiple of four is done from one more load, one position at a time, and
+// what lies past the last position in that load is not used.
+#ifdef NARROW
+#define F4 float
+#define LDF(a, i) vec4(a[4u * (i)], a[4u * (i) + 1u], a[4u * (i) + 2u], a[4u * (i) + 3u])
+#else
+#define F4 vec4
+#define LDF(a, i) a[i]
+#endif
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { uint p[]; };     // p[0]: the layer's first element in the value cache, p[1]: positions the caches hold, p[2]: log2 of the query heads that share a value head
+layout(set = 0, binding = 1) readonly buffer G { uint g[]; };     // g[0]: pos
+layout(set = 0, binding = 2) readonly buffer S { F4 s[]; };       // in: scores, [head][position]
+layout(set = 0, binding = 3) readonly buffer VC { F4 vc[]; };     // in: the value cache, [layer][element][position]
+layout(set = 0, binding = 4) writeonly buffer A { float a[]; };   // out: 128 for each head
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  uint h = i >> 7, d = i & 127u;
+  uint n = g[0] + 1u;                  // positions to attend to
+  uint nq = n >> 2, rest = n & 3u;     // as many of them as go four at a time, and the rest
+  uint sb = h * p[1] / 4u;             // the head's scores, in groups of four
+  uint vb = (p[0] + ((h >> p[2]) * 128u + d) * p[1]) / 4u;   // the element's values, in groups of four
+  float m = -3.4028234e38;
+  for (uint j = 0u; j < nq; j++) {
+    vec4 sv = LDF(s, sb + j);
+    m = max(max(m, max(sv.x, sv.y)), max(sv.z, sv.w));
+  }
+  if (rest != 0u) {
+    vec4 sv = LDF(s, sb + nq);
+    m = max(m, sv.x);
+    if (rest > 1u) m = max(m, sv.y);
+    if (rest > 2u) m = max(m, sv.z);
+  }
+  float den0 = 0.0, den1 = 0.0, num0 = 0.0, num1 = 0.0;
+  for (uint j = 0u; j < nq; j++) {
+    vec4 e = exp(LDF(s, sb + j) - m);
+    vec4 v = LDF(vc, vb + j);
+    den0 += e.x + e.z;
+    den1 += e.y + e.w;
+    num0 += e.x * v.x + e.z * v.z;
+    num1 += e.y * v.y + e.w * v.w;
+  }
+  if (rest != 0u) {
+    vec4 sv = LDF(s, sb + nq);
+    vec4 v = LDF(vc, vb + nq);
+    float e = exp(sv.x - m);
+    den0 += e;
+    num0 += e * v.x;
+    if (rest > 1u) { e = exp(sv.y - m); den0 += e; num0 += e * v.y; }
+    if (rest > 2u) { e = exp(sv.z - m); den0 += e; num0 += e * v.z; }
+  }
+  a[i] = (num0 + num1) / (den0 + den1);
+}

@@ -1,0 +1,48 @@
+#version 450
+// What happens to q, k and v between their projections and attention, for one token at position
+// pos. q (16 heads of 128) and k (8 heads of 128) get an RMSNorm over each head and then the
+// rotary position encoding. q goes to its own buffer. k and v go into the caches at this
+// position. 4096 threads: 64 groups of 64. Thread i handles element i of qkv: 0..2047 are q,
+// 2048..3071 are k, 3072..4095 are v.
+//
+// The rotation pairs element d of a head with element d + 64, by the angle pos * theta[d], where
+// theta[j] = 1000000 ^ (-j / 64). The angle is worked out in turns with whole-number arithmetic:
+// g[16 + j] holds theta[j] / (2 pi) as a fraction of 2^32, and the product with pos wraps round,
+// which is exactly what an angle does. So a large position costs no accuracy.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };      // the flat weights file
+layout(set = 0, binding = 1) readonly buffer P { uint p[]; };      // p[0]: word offset of q_norm's gain, p[1]: of k_norm's gain, p[2]: this layer's first element in the caches
+layout(set = 0, binding = 2) readonly buffer G { uint g[]; };      // g[0]: pos, g[16..79]: the rotation table
+layout(set = 0, binding = 3) readonly buffer QKV { float qkv[]; }; // in, 4096
+layout(set = 0, binding = 4) writeonly buffer Q { float q[]; };    // out, 2048
+layout(set = 0, binding = 5) writeonly buffer KC { float kc[]; };  // the key cache
+layout(set = 0, binding = 6) writeonly buffer VC { float vc[]; };  // the value cache
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  uint pos = g[0];
+  uint slot = p[2] + pos * 1024u;      // where this layer and position start in the caches
+  if (i >= 3072u) {
+    vc[slot + (i - 3072u)] = qkv[i];
+  } else {
+    uint d = i & 127u;                 // which element of its head
+    uint h0 = i - d;                   // where the head starts
+    float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    for (uint c = 0u; c < 128u; c += 4u) {
+      float v0 = qkv[h0 + c], v1 = qkv[h0 + c + 1u], v2 = qkv[h0 + c + 2u], v3 = qkv[h0 + c + 3u];
+      s0 += v0 * v0; s1 += v1 * v1; s2 += v2 * v2; s3 += v3 * v3;
+    }
+    float r = inversesqrt(((s0 + s1) + (s2 + s3)) * (1.0 / 128.0) + 1e-6);
+    // This element and its partner in the rotation, both normed.
+    uint d2 = d ^ 64u;
+    uint goff = i < 2048u ? p[0] : p[1];
+    uint ua = w[goff + (d >> 1)], ub = w[goff + (d2 >> 1)];
+    float a = qkv[i] * r * uintBitsToFloat((ua >> ((d & 1u) * 16u)) << 16);
+    float b = qkv[h0 + d2] * r * uintBitsToFloat((ub >> ((d2 & 1u) * 16u)) << 16);
+    // The angle, as a signed fraction of a turn, then in radians.
+    float ang = float(int(pos * g[16u + (d & 63u)])) * (6.283185307179586 / 4294967296.0);
+    float co = cos(ang), si = sin(ang);
+    // First half: a cos - b sin. Second half: a cos + b sin.
+    float o = d < 64u ? a * co - b * si : a * co + b * si;
+    if (i < 2048u) q[i] = o; else kc[slot + (i - 2048u)] = o;
+  }
+}
