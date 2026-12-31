@@ -141,11 +141,12 @@ to write. The device is not told; `notify` does that, once for however many entr
 def Queue.post (q : Queue) (slot length : Nat) (deviceWrites : Bool) : BaseIO Queue := do
   let slot := slot % q.layout.size
   let length := min length q.bufferSize
-  Hw.store (q.tables + (q.layout.descriptors + Virtq.descriptorSize * slot).toUInt64)
-    (Virtq.descriptor (q.bufferAddress slot) length (if deviceWrites then Virtq.flagWrite else 0) 0)
-  Hw.store (q.tables + (q.layout.availableSlot q.offered).toUInt64) (Virtq.le slot 2)
+  let tables := MutByteSlice.fromRawAddr q.tables q.layout.bytes.toUInt32
+  Virtq.writeDescriptor tables (q.layout.descriptors + Virtq.descriptorSize * slot).toUInt32
+    (q.bufferAddress slot) length.toUInt32 (if deviceWrites then Virtq.flagWrite.toUInt16 else 0) 0
+  tables.setU16LE (q.layout.availableSlot q.offered).toUInt32 slot.toUInt16
   let offered := (q.offered + 1) % 65536
-  Hw.store (q.tables + q.layout.availableIndex.toUInt64) (Virtq.le offered 2)
+  Hw.store16 (q.tables + q.layout.availableIndex.toUInt64) offered.toUInt16
   return { q with offered }
 
 /-- Tells the device there is something new in the queue. -/
@@ -161,11 +162,12 @@ def Queue.offer (q : Queue) (slot length : Nat) (deviceWrites : Bool) : BaseIO Q
 /-- The next entry the device has finished with, if there is one: which slot, and how many bytes the device
 says it wrote there (cut to the buffer's size). -/
 def Queue.take? (q : Queue) : BaseIO (Option (Nat × Nat) × Queue) := do
-  let index := Virtq.readLE (← Hw.load (q.tables + q.layout.usedIndex.toUInt64) 2) 0 2
+  let index := (← Hw.load16 (q.tables + q.layout.usedIndex.toUInt64)).toNat
   if index == q.taken then return (none, q)
-  let entry ← Hw.load (q.tables + (q.layout.usedSlot q.taken).toUInt64) 8
-  let slot := Virtq.readLE entry 0 4 % q.layout.size
-  let written := min (Virtq.readLE entry 4 4) q.bufferSize
+  let entryOff := (q.layout.usedSlot q.taken).toUInt32
+  let tables := MutByteSlice.fromRawAddr q.tables q.layout.bytes.toUInt32
+  let slot := (← tables.getU32LE entryOff).toNat % q.layout.size
+  let written := min (← tables.getU32LE (entryOff + 4)).toNat q.bufferSize
   return (some (slot, written), { q with taken := (q.taken + 1) % 65536 })
 
 /-- Waits for the device to finish with an entry, for at most `patience` looks. -/

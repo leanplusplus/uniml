@@ -251,8 +251,9 @@ private partial def pollUsed (dev : VirtioBlk) (byteOff batchOff batchLen n : Na
     let reqIdx := id / 3
     if seen[reqIdx]! then
       fail s!"device completed descriptor {id} twice"
-    seen := seen.set! reqIdx true
-    let status := (← Hw.load (dev.statusBase + (reqIdx * statusSlotStride).toUInt64) 1).get! 0
+    let seen' := seen.set! reqIdx true
+    seen := seen'
+    let status ← Volatile.load8 (dev.statusBase + (reqIdx * statusSlotStride).toUInt64)
     if status != 0 then
       fail s!"read failed at offset {byteOff + batchOff + reqIdx * reqBytes} (status {status})"
     let reqLen := min reqBytes (batchLen - reqIdx * reqBytes)
@@ -266,25 +267,32 @@ private def submitAndPoll (dev : VirtioBlk) (byteOff batchOff batchLen : Nat) : 
     fail s!"internal batch count {n} out of range (max {dev.inFlight})"
   let mask := dev.qSize - 1
   let availIdx := dev.availIdx
-  let statusInit := ByteArray.mk #[0xff]
+  let descSlice := MutByteSlice.fromRawAddr dev.descBase (dev.qSize * Virtq.descriptorSize).toUInt32
+  let availRing := MutByteSlice.fromRawAddr (dev.availBase + 4) (dev.qSize * 2).toUInt32
+  let reqSlice := MutByteSlice.fromRawAddr dev.reqBase 4096
+  let statSlice := MutByteSlice.fromRawAddr dev.statusBase 4096
   for i in [0:n] do
     let reqLen := min reqBytes (batchLen - i * reqBytes)
     let sector := (byteOff + batchOff + i * reqBytes) / sectorSize
     let d0 := 3 * i
     let d1 := d0 + 1
     let d2 := d0 + 2
-    let reqAddr := dev.reqBase + (i * reqSlotStride).toUInt64
-    let statAddr := dev.statusBase + (i * statusSlotStride).toUInt64
+    let reqOff := (i * reqSlotStride).toUInt32
+    let statOff := (i * statusSlotStride).toUInt32
+    let reqAddr := dev.reqBase + reqOff.toUInt64
+    let statAddr := dev.statusBase + statOff.toUInt64
     let bufAddr := dev.dataBase + (batchOff + i * reqBytes).toUInt64
-    Hw.store reqAddr (Virtq.le 0 4 ++ Virtq.le 0 4 ++ Virtq.le sector 8)
-    Hw.store statAddr statusInit
-    let descs :=
-      Virtq.descriptor reqAddr 16 Virtq.flagNext d1 ++
-      Virtq.descriptor bufAddr reqLen (Virtq.flagNext ||| Virtq.flagWrite) d2 ++
-      Virtq.descriptor statAddr 1 Virtq.flagWrite 0
-    Hw.store (dev.descBase + (d0 * Virtq.descriptorSize).toUInt64) descs
+    reqSlice.setU32LE reqOff 0
+    reqSlice.setU32LE (reqOff + 4) 0
+    reqSlice.setU64LE (reqOff + 8) sector.toUInt64
+    statSlice.setU8 statOff 0xff
+    let descOff := (d0 * Virtq.descriptorSize).toUInt32
+    Virtq.writeDescriptor descSlice descOff reqAddr 16 Virtq.flagNext.toUInt16 d1.toUInt16
+    Virtq.writeDescriptor descSlice (descOff + 16) bufAddr reqLen.toUInt32
+      (Virtq.flagNext ||| Virtq.flagWrite).toUInt16 d2.toUInt16
+    Virtq.writeDescriptor descSlice (descOff + 32) statAddr 1 Virtq.flagWrite.toUInt16 0
     let ringSlot := (availIdx.toNat + i) &&& mask
-    Hw.store16 (dev.availBase + 4 + (ringSlot * 2).toUInt64) d0.toUInt16
+    availRing.setU16LE (ringSlot * 2).toUInt32 d0.toUInt16
   let newAvail := availIdx + n.toUInt16
   Hw.store16 (dev.availBase + 2) newAvail
   Hw.write dev.notifyAddr 2 0

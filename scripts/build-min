@@ -21,7 +21,8 @@ rsp=".lake/build/bin/$exe.rsp"
 [ -f "$rsp" ] || { echo "build-min: no $rsp (run: lake build $exe)" >&2; exit 2; }
 
 toolchain="$(lean --print-prefix)"
-cc="$toolchain/bin/clang"
+cc="${SILO_CLANG:-$toolchain/bin/clang}"
+clang_inc="${SILO_CLANG_INC:-$toolchain/include/clang}"
 out=".lake/build/rt-min"
 mkdir -p "$out"
 
@@ -32,7 +33,7 @@ for source in "$os"/rt/*.c "$out"/printed/*.c; do
   case "$source" in */rt/platform_*.c) continue ;; esac
   object="$out/$(basename "${source%.c}").o"
   # Freestanding, with only the compiler's own headers: the runtime may not lean on a C library.
-  "$cc" -c -O2 -Wall -Wextra -Werror -ffreestanding -nostdinc -isystem "$toolchain/include/clang" \
+  "$cc" -c -O2 -Wall -Wextra -Werror -ffreestanding -nostdinc -isystem "$clang_inc" \
     -I "$toolchain/include" -I "$os/rt" -fdata-sections -ffunction-sections \
     ${extra[@]+"${extra[@]}"} -o "$object" "$source"
   objects+=("$object")

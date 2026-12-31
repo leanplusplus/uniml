@@ -12,16 +12,6 @@ def mtu : Nat := 1500
 private def broadcast : ByteArray := ⟨#[255,255,255,255,255,255]⟩
 private def zeros (len : Nat) : ByteArray := ByteArray.mk (Array.replicate len (0 : UInt8))
 
-private def be16 (n : Nat) : ByteArray :=
-  ByteArray.empty.push (n >>> 8).toUInt8 |>.push n.toUInt8
-
-/-- Callers check that both bytes are present. -/
-private def get16 (buf : ByteArray) (i : Nat) : Nat :=
-  (buf[i]!.toNat <<< 8) + buf[i+1]!.toNat
-
-private def put16 (buf : ByteArray) (i n : Nat) : ByteArray :=
-  (buf.set! i (n >>> 8).toUInt8).set! (i + 1) n.toUInt8
-
 /-- RFC 1071 one's-complement checksum. An IP packet and pseudo-header fit in a 32-bit sum before folding. -/
 def checksum (buf : ByteArray) : Nat := Id.run do
   let mut sum := 0

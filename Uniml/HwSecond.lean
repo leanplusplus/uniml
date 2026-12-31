@@ -35,16 +35,10 @@ opaque whereSecond : BaseIO (Array UInt64)
 
 /-- Has the processor's own loads and stores reach `size` bytes of a window from `address`: whole
 pages. In a trust domain the firmware leaves a window marked as the domain's own memory, which it is
-not, and `readDirect` and `writeDirect` on it stop the machine until this has marked it shared. False
-if it could not be done; nothing is then changed that matters. -/
+not, and direct volatile loads and stores on it stop the machine until this has marked it shared.
+Returns the opened window base address in the machine's memory, or `0` if it could not be done. -/
 @[extern "silo_hw_open_direct"]
-opaque openDirect (address : UInt64) (size : USize) : BaseIO Bool
-
-/-- A 32-bit device register read by the processor's own load and not by way of the firmware: the
-other half of `writeDirect`. For registers that are the device's own hardware. Stops the machine if
-`address` is not inside a window. -/
-@[extern "silo_hw_read_direct"]
-opaque readDirect (address : UInt64) : BaseIO UInt32
+opaque openDirect (address : UInt64) (size : USize) : BaseIO UInt64
 
 /-- `size` bytes of zeroed memory the second device can be pointed at, page-aligned and never freed.
 Zero if its arena has no room left. -/

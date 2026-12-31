@@ -25,16 +25,18 @@ structure Response where
 def Response.header (r : Response) (name : String) : Option ByteArray :=
   (r.headers.find? (·.1 == name.toUTF8)).map (·.2)
 
-/-- Where `needle` first lies in `hay` at or after `start`. -/
+/-- Where `needle` first lies in `hay` at or after `start`, scanned in place via zero-copy `ByteSpan`. -/
 def find (hay needle : @& ByteArray) (start : Nat) : Option Nat :=
-  go hay needle start (hay.size + 1 - start)
+  let nSpan := ByteSpan.whole needle
+  let nLen := needle.usize
+  go hay needle nSpan nLen start (hay.size + 1 - start)
 where
-  go (hay needle : @& ByteArray) (i : Nat) : Nat → Option Nat
+  go (hay needle : @& ByteArray) (nSpan : ByteSpan) (nLen : USize) (i : Nat) : Nat → Option Nat
     | 0 => none
     | fuel + 1 =>
       if i + needle.size > hay.size then none
-      else if hay.extract i (i + needle.size) == needle then some i
-      else go hay needle (i + 1) fuel
+      else if ByteSpan.eqBytes hay { off := i.toUSize, len := nLen } needle nSpan then some i
+      else go hay needle nSpan nLen (i + 1) fuel
 
 def crlf : ByteArray := ByteArray.mk #[0x0d, 0x0a]
 
@@ -85,7 +87,7 @@ def chunks (b : @& ByteArray) (limit : Nat) : Nat → Nat → ByteArray → Opti
       | some size =>
         if body.size + size > limit then none
         else if b.size < stop + 2 + size + 2 then some none
-        else if b.extract (stop + 2 + size) (stop + 4 + size) != crlf then none
+        else if !ByteSpan.eqBytes b { off := (stop + 2 + size).toUSize, len := 2 } crlf (ByteSpan.whole crlf) then none
         else chunks b limit fuel (stop + 4 + size) (body ++ b.extract (stop + 2) (stop + 2 + size))
 
 /-- An answer read from the start of `b`. `ended` says the connection is over, which is how an answer with
@@ -96,8 +98,10 @@ def response (b : @& ByteArray) (ended : Bool) (limit : Nat := 16 * 1024 * 1024)
   | none => if b.size > 65536 then .broken "headers too long" else if ended then .broken "cut short" else .more
   | some stop =>
     let first := (find b crlf 0).getD stop
+    let http1 := "HTTP/1.".toUTF8
     -- "HTTP/1.1 200 ...": the number is the three bytes from the ninth.
-    match (if first ≥ 12 && b.extract 0 7 == "HTTP/1.".toUTF8 && Fast.byte b 8 == 0x20 then numberIn 10 (b.extract 9 12) else none) with
+    match (if first ≥ 12 && ByteSpan.eqBytes b { off := 0, len := 7 } http1 (ByteSpan.whole http1) && Fast.byte b 8 == 0x20 then
+        numberIn 10 (b.extract 9 12) else none) with
     | none => .broken "not an answer in HTTP/1.1"
     | some status =>
       let headers := fields b stop (first + 2) #[] (stop / 4 + 1)

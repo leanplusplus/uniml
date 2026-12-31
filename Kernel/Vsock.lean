@@ -16,13 +16,46 @@ namespace Kernel.Vsock
 
 /-! ## Bytes -/
 
-/-- `value` appended as `width` little-endian bytes. -/
-def putLE (out : ByteArray) (value width : Nat) : ByteArray :=
-  (List.range width).foldl (fun out i => out.push (value >>> (8 * i)).toUInt8) out
+@[inline] private def pushU16LE (b : ByteArray) (v : UInt16) : ByteArray :=
+  (b.push v.toUInt8).push (v >>> 8).toUInt8
+
+@[inline] private def pushU32LE (b : ByteArray) (v : UInt32) : ByteArray :=
+  (((b.push v.toUInt8).push (v >>> 8).toUInt8).push (v >>> 16).toUInt8).push (v >>> 24).toUInt8
+
+@[inline] private def pushU64LE (b : ByteArray) (v : UInt64) : ByteArray :=
+  pushU32LE (pushU32LE b v.toUInt32) (v >>> 32).toUInt32
+
+@[inline] private def readU16LE (b : @& ByteArray) (off : Nat) : UInt16 :=
+  if h : off + 1 < b.size then
+    b[off].toUInt16 ||| (b[off + 1].toUInt16 <<< 8)
+  else 0
+
+@[inline] private def readU32LE (b : @& ByteArray) (off : Nat) : UInt32 :=
+  if h : off + 3 < b.size then
+    b[off].toUInt32 ||| (b[off + 1].toUInt32 <<< 8) |||
+    (b[off + 2].toUInt32 <<< 16) ||| (b[off + 3].toUInt32 <<< 24)
+  else 0
+
+@[inline] private def readU64LE (b : @& ByteArray) (off : Nat) : UInt64 :=
+  (readU32LE b off).toUInt64 ||| ((readU32LE b (off + 4)).toUInt64 <<< 32)
+
+/-- `value` appended as `width` little-endian bytes (zero `List` allocation). -/
+def putLE (out : ByteArray) (value width : Nat) : ByteArray := Id.run do
+  let mut out := out
+  let mut i : Nat := 0
+  while i < width do
+    out := out.push (value >>> (8 * i)).toUInt8
+    i := i + 1
+  return out
 
 /-- The `width` little-endian bytes at `offset`. Only called with `offset + width ≤ b.size`. -/
-def getLE (b : ByteArray) (offset width : Nat) : Nat :=
-  (List.range width).foldl (fun acc i => acc ||| (b[offset + i]!.toNat <<< (8 * i))) 0
+def getLE (b : @& ByteArray) (offset width : Nat) : Nat := Id.run do
+  let mut acc : Nat := 0
+  let mut i : Nat := 0
+  while i < width do
+    acc := acc ||| (b[offset + i]!.toNat <<< (8 * i))
+    i := i + 1
+  return acc
 
 /-! ## Packets -/
 
@@ -59,24 +92,24 @@ structure Header where
   deriving BEq, Repr, Inhabited
 
 def Header.encode (h : Header) : ByteArray :=
-  ByteArray.empty
-    |> (putLE · h.srcCid.toNat 8) |> (putLE · h.dstCid.toNat 8)
-    |> (putLE · h.srcPort.toNat 4) |> (putLE · h.dstPort.toNat 4)
-    |> (putLE · h.len.toNat 4) |> (putLE · h.type.toNat 2) |> (putLE · h.op.toNat 2)
-    |> (putLE · h.flags.toNat 4) |> (putLE · h.bufAlloc.toNat 4) |> (putLE · h.fwdCnt.toNat 4)
+  ByteArray.emptyWithCapacity 44
+    |> (pushU64LE · h.srcCid) |> (pushU64LE · h.dstCid)
+    |> (pushU32LE · h.srcPort) |> (pushU32LE · h.dstPort)
+    |> (pushU32LE · h.len) |> (pushU16LE · h.type) |> (pushU16LE · h.op)
+    |> (pushU32LE · h.flags) |> (pushU32LE · h.bufAlloc) |> (pushU32LE · h.fwdCnt)
 
 /-- The header at the start of `b`. Only called with `headerSize ≤ b.size`. -/
-def Header.decode (b : ByteArray) : Header where
-  srcCid := (getLE b 0 8).toUInt64
-  dstCid := (getLE b 8 8).toUInt64
-  srcPort := (getLE b 16 4).toUInt32
-  dstPort := (getLE b 20 4).toUInt32
-  len := (getLE b 24 4).toUInt32
-  type := (getLE b 28 2).toUInt16
-  op := (getLE b 30 2).toUInt16
-  flags := (getLE b 32 4).toUInt32
-  bufAlloc := (getLE b 36 4).toUInt32
-  fwdCnt := (getLE b 40 4).toUInt32
+def Header.decode (b : @& ByteArray) : Header where
+  srcCid := readU64LE b 0
+  dstCid := readU64LE b 8
+  srcPort := readU32LE b 16
+  dstPort := readU32LE b 20
+  len := readU32LE b 24
+  type := readU16LE b 28
+  op := readU16LE b 30
+  flags := readU32LE b 32
+  bufAlloc := readU32LE b 36
+  fwdCnt := readU32LE b 40
 
 structure Packet where
   header : Header

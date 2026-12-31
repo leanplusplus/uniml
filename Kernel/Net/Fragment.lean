@@ -8,13 +8,6 @@ namespace Kernel.Net.Fragment
 
 open Internet
 
-private def get16 (b : ByteArray) (at_ : Nat) : Nat :=
-  b[at_]!.toNat * 256 + b[at_ + 1]!.toNat
-
-private def be16 (v : Nat) : ByteArray := ⟨#[(v / 256).toUInt8, v.toUInt8]⟩
-private def put16 (b : ByteArray) (pos v : Nat) : ByteArray :=
-  (b.set! pos (v / 256).toUInt8).set! (pos+1) v.toUInt8
-
 private structure Key where
   addrs : ByteArray
   id : ByteArray

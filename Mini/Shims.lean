@@ -360,7 +360,7 @@ def program : Program := {
       ]
     },
 
-    -- === boot/efi/hw.c pure HW timing / pause / cmdline ===
+    -- === boot/efi/hw.c pure HW timing / cmdline ===
     { name := "silo_hw_command_line"
       parameters := []
       seen := some { result := "lean_object *", parameters := [] }
@@ -375,14 +375,6 @@ def program : Program := {
       body := [
         .outside (some "t") "mini_hw_ticks()",
         .give (.var "t")
-      ]
-    },
-    { name := "silo_hw_pause"
-      parameters := []
-      seen := some { result := "lean_object *", parameters := [] }
-      body := [
-        .outside none "mini_hw_pause()",
-        .give 1 -- lean_box(0)
       ]
     },
 

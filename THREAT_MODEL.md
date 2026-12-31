@@ -22,10 +22,24 @@ domain holds here, with these additions.
 - **One stretch of a window can be opened to the processor.** `Hw.openDirect` has the C in
   `boot/hw.c` change the firmware's page tables, which the guest runs on: the pages of that stretch
   are marked shared with the host, large pages broken up first, in at most four tables of the
-  guest's own. It reads which bit means "shared" from a page of the arena. A wrong edit here could
+  guest's own, and returns the physical base address of the opened 1 MiB BAR0 aperture (or `0` on
+  failure). It reads which bit means "shared" from a page of the arena. A wrong edit here could
   map anything, so this is the most delicate C in the image; it takes an address only inside a window
-  of a claimed device, and whole pages. `gpu-boot` opens one megabyte, the card's view of its own
-  memory. What is read there is the host's word like every other register, only sooner.
+  of a claimed device, and whole pages. Once `Hw.openDirect` returns that base address, `Uniml/Gpu/Rm.lean`
+  reads and writes the opened 1 MiB aperture directly with Lean's inline `Init.System.Volatile`
+  (`Volatile.load32`/`store32`) with no per-word C shim. `gpu-boot` opens one megabyte, the card's
+  view of its own memory. What is read there is the host's word like every other register, only sooner.
+- **Hot data-plane MMIO and DMA descriptor rings run directly in Lean via `Init.System.Volatile`,
+  `Init.Data.MutByteSlice`, and linear `@* DmaBuf`.** `Kernel/Hw.lean` inlines `Volatile.load16`,
+  `Volatile.store16` + `Volatile.fence`, `Volatile.load32`, `Volatile.store32`, and
+  `Volatile.cpuPause` directly (retiring the C `silo_hw_load16`/`store16`/`load32`/`store32`/
+  `read_direct`/`write_direct`/`pause` shims from `boot/hw.c`, `boot/efi/hw.c`, `rt/bare/hw.c`,
+  and `Mini/Shims.lean`), while keeping UEFI `PciIo` setup, DMA arena allocation, and TDX `%cr3`
+  page-table editing in C. `Kernel/Net/{VirtioNet,Gvnic}.lean`, `Kernel/Virtq.lean`,
+  `Kernel/Virtio.lean`, and `Uniml/VirtioBlk.lean` access DMA descriptor rings directly via
+  `MutByteSlice` and track owned TX/RX buffer physical addresses via linear `@* DmaBuf` handles,
+  eliminating descriptor scratch `ByteArray` bounce copies while preserving the same shared-DMA
+  trust boundary (the host can still read or modify any byte in shared DMA memory at any time).
 - **The card's tables and a channel's memory are in card memory, which the guest cannot check.** The
   driver writes page tables and reads them back through the card. A host that answers falsely can
   make the card map what it likes for the card's own work. In ordinary mode that gives it nothing it

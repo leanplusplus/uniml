@@ -25,9 +25,10 @@ for by both an Intel TDX Quote v4 and the card's signed SPDM P-384 attestation.
 - **Results & overview:** [`docs/index.html`](docs/index.html)
 - **Measured runs, timings, and what was not run:** [`TODO.md`](TODO.md)
 - **What is trusted, verified, and left unchecked:** [`THREAT_MODEL.md`](THREAT_MODEL.md)
-- **Lean toolchain (`lean4-stack-v4`):** targets the stacked Lean 4 compiler toolchain. Note that
-  `lean4` PRs #9 and #10 are placeholders/examples and a QA testbed for future upstream Lean work,
-  not finalized upstream Lean compiler PRs.
+- **Lean toolchain (`leanplusplus/lean4:v4.38.0-lnpp.4`):** targets the Lean++ zero-copy systems
+  compiler toolchain (`Init.System.Volatile`, `Init.Data.MutByteSlice`, `Init.Data.ByteSpan`,
+  linear `@* DmaBuf`, `compiler.unboxScalars`, `compiler.scalarizeLoops`, and `@[secret]`
+  constant-time verification).
 
 ## Architecture (4 layers)
 
@@ -56,12 +57,13 @@ channels).
 
 ## Hosted build and tests
 
-With [elan](https://github.com/leanprover/elan) and the `lean4-stack-v4` toolchain configured in
+With [elan](https://github.com/leanprover/elan) and the `leanplusplus/lean4:v4.38.0-lnpp.4` toolchain configured in
 `lean-toolchain`:
 
 ```sh
-scripts/check-boundaries          # enforce layer boundaries and zero forbidden refs
-lake build Mini.Run && lake build # type-check and build all libraries and executables
+scripts/check-boundaries            # enforce layer boundaries and zero forbidden refs
+lake build Mini.Run Proofs Kernel.VsockProofs && lake build
+python3 scripts/check-zerocopy-ir.py # verify 0-alloc unboxed/scalarized C IR & inline Volatile MMIO
 
 .lake/build/bin/mini-test
 .lake/build/bin/rt-test
@@ -74,10 +76,10 @@ lake build Mini.Run && lake build # type-check and build all libraries and execu
 .lake/build/bin/net-route-test
 .lake/build/bin/net-dns-test
 .lake/build/bin/demo-test
-.lake/build/bin/tls-test          # checks Tls/{vectors,hpke,handshakes}.txt + 828 bit-flips
-.lake/build/bin/crypto-check      # AES-256-GCM, HKDF-SHA-384, P-384, RSA-PSS
-.lake/build/bin/model-check       # SHA-256, statement (v1/v2/key), and HPKE
-.lake/build/bin/crypto-check-efi  # hosted run of all 52 @[secret] primitives
+.lake/build/bin/tls-test            # checks Tls/{vectors,hpke,handshakes}.txt + 828 bit-flips
+.lake/build/bin/crypto-check        # AES-256-GCM, HKDF-SHA-384, P-384, RSA-PSS
+.lake/build/bin/model-check         # SHA-256, statement (v1/v2/key), and HPKE
+.lake/build/bin/crypto-check-efi    # hosted run of all 46 @[secret] primitives
 ```
 
 `TlsTest.lean` keeps `compiler.ownership.check` enabled on all library modules, with
@@ -144,25 +146,25 @@ verify/verify-attestation --document document.bin --nonce <nonce-hex> --pcrs sil
 All `@[secret]` primitives across `Secret`, `Tls`, and `Uniml.Crypto` are audited at the x86-64
 ELF64 machine-code level with `lean-bincheck sail-audit --strict` (zero `@[secret scrub]` wrappers
 and zero `lean4` compiler edits). All three audited x86-64 ELF64 binaries — `uniml_ct_audit` and
-both `dev` and `tdx` `crypto-check-efi` `image.elf` images — pass **52/52 CLEAN, 0 FAIL**:
+both `dev` and `tdx` `crypto-check-efi` `image.elf` images — pass **46/46 CLEAN, 0 FAIL**:
 
 | Module | Symbols | Audited functions |
 | --- | ---: | --- |
 | `Secret` | 3 | `selectBit`, `selectMask`, `ctEq4` |
 | `Tls.X25519` | 16 | `copy`, `carry`, `add`, `sub`, `getLimb`, `setLimb`, `mulLoop`, `mul`, `square`, `mulSmall`, `select01..89`, `selectBit` |
-| `Tls.ChaCha20` | 9 | `lo32`, `hi32`, `pack32`, `rotl`, `doubleRoundLoop`, `doubleRound`, `addPair32`, `addPairsLoop`, `blockWords` |
-| `Tls.Poly1305` | 5 | `carryAcc`, `polyRowLoop`, `step`, `finalize___lam__0`, `finalize` |
+| `Tls.ChaCha20` | 4 | `rotl`, `doubleRound`, `addWords`, `blockWords` (direct 16×`UInt32` `Words`) |
+| `Tls.Poly1305` | 4 | `carryAcc`, `polyRowLoop`, `step`, `finalize` |
 | `Uniml.Crypto.Aes` | 12 | `double`, `times___lam__0`, `times`, `turn`, `sub`, `mix`, `SecretBlock.{xor, shiftRows, round, finalRound, consumeWipe (wiped 16/16 B), tempStackRound}` |
 | `Uniml.Crypto.Gcm` | 3 | `Wide.{ctEq, consumeWipe (wiped 16/16 B)}`, `times` |
 | `Uniml.Crypto.P384` | 4 | `ctMaskSelect`, `SecretScalar384.{ctEq, consumeWipe (wiped 48/48 B), tempStackEq}` |
-| **Total** | **52** | **52 CLEAN, 0 FAIL** (`Secret` 3 + `Tls` 30 + `Uniml.Crypto` 19) |
+| **Total** | **46** | **46 CLEAN, 0 FAIL** (`Secret` 3 + `Tls` 24 + `Uniml.Crypto` 19) |
 
 Run the standalone strict audit and its fail-closed negative control inside `ct-audit-x86/`:
 
 ```sh
 cd ct-audit-x86
 lake clean
-# Positive target: 52 CLEAN, 0 FAIL | overall: PASSED
+# Positive target: 46 CLEAN, 0 FAIL | overall: PASSED
 LEAN_CC="$PWD/x86_64_elf_cc.py" LAKE_SECRET_AUDIT=strict PATH="/nonexistent" lake build uniml_ct_audit
 
 # Negative control: 0 CLEAN, 1 FAIL (silo_ct_same_leak: secret-branch, unwiped-stack-spill)
@@ -342,7 +344,7 @@ TDX quote.
 | `Uniml/HwSecond.lean`, `Uniml/Gpu/`, `Uniml/Model/`, `Uniml/Text/`, `Uniml/Proof.lean`, `Uniml/Sha256*.lean` | Layer 3: second PCI device, H100 driver, Qwen3-4B/0.6B scheduler and Hopper `sm_90a` kernels, BPE tokenizer, SHA-256, and `UNIMLKEY1`/`UNIMLANS2` HPKE sealing (incl. `sealChunk?`) |
 | `GpuBoot.lean`, `GpuProbe.lean`, `FirmwareCheck.lean`, `ModelCheck.lean`, `CryptoCheck.lean`, `CryptoCheckEfi.lean` | Layer 3 executables and offline/freestanding checks |
 | `rt/`, `boot/` | Freestanding minimal runtime (`rt/hosted/second.c` for hosted second-PCI-device shims), Nitro boot stub, `boot/efi/*`, and `boot/{hw.c,cipher.c}` |
-| `ct-audit-x86/` | Standalone strict x86-64 ELF64 `lean-bincheck sail-audit` harness for all 52 `@[secret]` primitives plus `uniml_ct_audit_leak` negative control |
+| `ct-audit-x86/` | Standalone strict x86-64 ELF64 `lean-bincheck sail-audit` harness for all 46 `@[secret]` primitives plus `uniml_ct_audit_leak` negative control |
 | `verify/`, `third_party/` | Off-host AWS Nitro attestation verifier, TDX quote verifier (`verify/verify-tdx-quote`), and Nitro EIF build support |
 | `scripts/` | Unified `build-efi`, `build-bare`, `build-eif`, `build-min`, `check-boundaries`, `run-efi`, `test-efi`, `tdx-quote`, `run-qemu`, `run-gpu`, `send-firmware`, `check-answer`, `os-server.py`, `os-shell.py`, `openai-proxy.py`, `test-openai-proxy.py`, `launch-public-os.sh`, `cc-*`, `pack-tokenizer`, `fuzz-alloc` |
 | `docs/` | Overview & benchmarks (`docs/index.html`), interactive Confidential OS terminal (`docs/os.html`), and browser TDX/NVIDIA/HPKE verifier (`docs/os.js`, `docs/verify.js`, `docs/seal.js`) |

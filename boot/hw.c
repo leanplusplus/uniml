@@ -309,15 +309,19 @@ lean_obj_res silo_hw_store(uint64_t address, b_lean_obj_arg bytes) {
     return lean_box(0);
 }
 
-// The same into and out of a part of an array that is there already, so that a batch of frames costs no
-// allocation. The array filled must have one owner: it is changed where it is.
-lean_obj_res silo_hw_load_into(uint64_t address, lean_obj_arg bytes, size_t at, size_t size) {
+// Writes a two-byte big-endian frame length at `at` and copies `size` bytes of device memory into
+// `bytes` from `at + 2` on, in place without allocating. The array filled must have one owner.
+lean_obj_res silo_hw_load_frame(uint64_t address, b_lean_obj_arg bytes, size_t at, size_t size) {
     uint8_t const *from = device_memory(address, size);
     if (!lean_is_exclusive(bytes)) rt_stop("a driver filled an array that something else also holds");
-    if (at > lean_sarray_size(bytes) || size > lean_sarray_size(bytes) - at)
+    if (at > lean_sarray_size(bytes) || size > lean_sarray_size(bytes) - at ||
+        2 > lean_sarray_size(bytes) - at - size)
         rt_stop("a driver filled an array past its end");
-    copy(lean_sarray_cptr(bytes) + at, from, size);
-    return bytes;
+    uint8_t *dst = lean_sarray_cptr(bytes) + at;
+    dst[0] = (uint8_t)(size >> 8);
+    dst[1] = (uint8_t)size;
+    copy(dst + 2, from, size);
+    return lean_box(0);
 }
 
 lean_obj_res silo_hw_store_from(uint64_t address, b_lean_obj_arg bytes, size_t at, size_t size) {
@@ -327,41 +331,12 @@ lean_obj_res silo_hw_store_from(uint64_t address, b_lean_obj_arg bytes, size_t a
     return lean_box(0);
 }
 
-// Two bytes of device memory read, or written, in one go. A queue's position is such a pair, changed by
-// the other side while this side looks: copied a byte at a time it can be read half old and half new,
-// which is a position 256 away from either. (It was, until this was here: whole queues of frames were
-// taken a second time, and sent a second time.) The address must be even.
-static volatile uint16_t *pair_at(uint64_t address) {
-    if (address & 1) rt_stop("a driver reached for two bytes of device memory at an odd address");
-    return (volatile uint16_t *)device_memory(address, 2);
-}
-
-uint16_t silo_hw_load16(uint64_t address) {
-    return *pair_at(address);
-}
-
-// The write is made to have happened before anything read after it: a driver writes how far it has got
-// and then reads whether the other side is still looking, the other side does the same the other way
-// round, and a processor that let the read go ahead of its own write would have each see the other's
-// old word and both stop.
-lean_obj_res silo_hw_store16(uint64_t address, uint16_t value) {
-    *pair_at(address) = value;
-    __sync_synchronize();
-    return lean_box(0);
-}
-
-// A device register written by the processor's own store, and not by way of the firmware. In a trust
-// domain the firmware does not touch a register itself: it asks the host to carry the access out. Some
-// registers are the device's own all the way down and only answer to a store made on them (the
-// doorbells of Google's network card, on the machines where the card is hardware): an operating system
-// writes those directly, and so does this. The register must be in a window of the claimed device, like
-// any other; where it is in the machine's addresses is the firmware's word.
-lean_obj_res silo_hw_write_direct(uint64_t address, uint32_t value) {
+// The machine's direct base address for a claimed PCI register window, queried once at bring-up so
+// hardware doorbells can be written inline via `Init.System.Volatile.store32`.
+uint64_t silo_hw_window_base(uint64_t address) {
     uint8_t bar = 0;
     Device *device = window_of(address, 4, &bar);
-    if (!device->window_start[bar]) rt_stop("a driver wrote directly to a window the firmware gave no place for");
-    *(volatile uint32_t *)(uintptr_t)(device->window_start[bar] + (address & 0xffffffff)) = value;
-    return lean_box(0);
+    return device->window_start[bar] ? (device->window_start[bar] + (address & 0xffffffff)) : 0;
 }
 
 // In a trust domain a page is the domain's own or shared with the host, and the page tables say which.
@@ -411,7 +386,7 @@ static uint64_t *page_entry(uint64_t address, int split) {
     }
 }
 
-uint8_t silo_hw_open_direct(uint64_t address, size_t size) {
+uint64_t silo_hw_open_direct(uint64_t address, size_t size) {
     uint8_t bar = 0;
     Device *device = window_of(address, 4, &bar);
     uint64_t offset = address & 0xffffffff;
@@ -426,38 +401,15 @@ uint8_t silo_hw_open_direct(uint64_t address, size_t size) {
     uint64_t was = control_register(0);
     __asm__ volatile("mov %0, %%cr0" : : "r"(was & ~(1ull << 16)));
     uint8_t done = 1;
-    for (uint64_t page = device->window_start[bar] + offset, end = page + size; page < end; page += 4096) {
+    uint64_t base = device->window_start[bar] + offset;
+    for (uint64_t page = base, end = page + size; page < end; page += 4096) {
         uint64_t *entry = page_entry(page, 1);
         if (!entry) { done = 0; break; }
         *entry |= shared;
         __asm__ volatile("invlpg (%0)" : : "r"((void *)(uintptr_t)page) : "memory");
     }
     __asm__ volatile("mov %0, %%cr0" : : "r"(was));
-    return done;
-}
-
-// And read the same way. The graphics card shows its own memory through a megabyte of its registers,
-// four bytes at a time; asked of the host one by one that is microseconds each, and there are millions.
-uint32_t silo_hw_read_direct(uint64_t address) {
-    uint8_t bar = 0;
-    Device *device = window_of(address, 4, &bar);
-    if (!device->window_start[bar]) rt_stop("a driver read directly from a window the firmware gave no place for");
-    return *(volatile uint32_t *)(uintptr_t)(device->window_start[bar] + (address & 0xffffffff));
-}
-
-// Four bytes of device memory read in one go, at an address that is a multiple of four: a count the
-// other side keeps adding to, which read a byte at a time could come out part old and part new.
-uint32_t silo_hw_load32(uint64_t address) {
-    if (address & 3) rt_stop("a driver reached for four bytes of device memory at an address not a multiple of four");
-    return *(volatile uint32_t *)device_memory(address, 4);
-}
-
-// Four bytes of device memory written in one go, at an address that is a multiple of four: a length in
-// a queue's table, say, which the other side must not see half written.
-lean_obj_res silo_hw_store32(uint64_t address, uint32_t value) {
-    if (address & 3) rt_stop("a driver reached for four bytes of device memory at an address not a multiple of four");
-    *(volatile uint32_t *)device_memory(address, 4) = value;
-    return lean_box(0);
+    return done ? base : 0;
 }
 
 #ifndef LEAN_SILICON_NATIVE_SHIMS
@@ -472,10 +424,5 @@ uint64_t silo_hw_ticks(void) {
     uint32_t low, high;
     __asm__ volatile("lfence; rdtsc" : "=a"(low), "=d"(high) :: "memory");
     return ((uint64_t)high << 32) | low;
-}
-
-lean_obj_res silo_hw_pause(void) {
-    __asm__ volatile("pause");
-    return lean_box(0);
 }
 #endif

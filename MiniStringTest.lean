@@ -97,8 +97,8 @@ def outside : Outside := fun c arguments s => do
   | "rt_utf8_strict", [b0, b1, b2, b3, available] =>
     pure ((Runtime.Utf8.strict b0.toUInt8 b1.toUInt8 b2.toUInt8 b3.toUInt8 available.toUSize).toUInt64, s)
   | "rt_utf8_read", [b0, b1, b2, b3, available] =>
-    pure (Runtime.Utf8.read b0.toUInt8 b1.toUInt8 b2.toUInt8 b3.toUInt8 available.toUSize, s)
-  | "rt_utf8_write", [c] => pure (Runtime.Utf8.write c.toUInt32, s)
+    pure (Runtime.Utf8.readWord b0.toUInt8 b1.toUInt8 b2.toUInt8 b3.toUInt8 available.toUSize, s)
+  | "rt_utf8_write", [c] => pure (Runtime.Utf8.writeWord c.toUInt32, s)
   | "rt_utf8_claims", [c, most] => pure ((Runtime.Utf8.claims c.toUInt8 most.toUInt8).toUInt64, s)
   | _, _ => throw s!"nothing here plays {c} {arguments}"
 

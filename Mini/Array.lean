@@ -242,6 +242,12 @@ def exported : List Function := [
     body := [
       .callOther (some "differ") "memcmp" ["a1" + 24, "a2" + 24, widthOf "a1" * sizeOf "a1"],
       .give (Expr.eq "differ" 0)] },
+  { name := "lean_copy_sarray"
+    about := "A copy of a scalar array grown to `capacity`."
+    seen := some { result := object, parameters := [object, "size_t"] }, parameters := ["a", "capacity"],
+    body := [
+      .call (some "r") "copy_sarray" ["a", "capacity"],
+      .give "r"] },
   { name := "lean_copy_sarray_nonlinear"
     about := "A copy of a scalar array someone else also holds, which compiled Lean asks for before changing it."
     seen := some { result := object, parameters := [object, "size_t"] }, parameters := ["a", "capacity"],

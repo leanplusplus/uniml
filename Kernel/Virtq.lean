@@ -1,31 +1,70 @@
+import Init.Data.MutByteSlice
+
 /-! # A virtqueue's memory, as bytes
 
 A virtio device and its driver pass buffers through a queue made of three tables in shared memory: the
 descriptors (which buffers there are), the available ring (which ones the driver has offered) and the used
 ring (which ones the device has finished with, and how many bytes it wrote). This file is where each field
-of those tables lives and how it is spelt, as pure functions. `Kernel/Virtio.lean` does the reading and
-writing.
+of those tables lives and how it is spelt, both as pure functions and in-place over `MutByteSlice`.
+`Kernel/Virtio.lean`, `Kernel/Net/VirtioNet.lean`, and `Uniml/VirtioBlk.lean` do the reading and writing.
 
 The layout is virtio's split virtqueue, little-endian throughout. -/
 
 namespace Kernel.Virtq
 
-/-- `value` as `width` little-endian bytes. -/
-def le (value width : Nat) : ByteArray :=
-  (List.range width).foldl (fun out i => out.push (value >>> (8 * i)).toUInt8) ByteArray.empty
+/-- `value` as `width` little-endian bytes (zero `List` allocation). -/
+def le (value width : Nat) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity width
+  let mut i : Nat := 0
+  while i < width do
+    out := out.push (value >>> (8 * i)).toUInt8
+    i := i + 1
+  return out
 
 /-- The `width` little-endian bytes at `offset`, or 0 if `b` is too short to hold them. -/
-def readLE (b : ByteArray) (offset width : Nat) : Nat :=
-  if offset + width > b.size then 0 else
-  (List.range width).foldl (fun acc i => acc ||| (b[offset + i]!.toNat <<< (8 * i))) 0
+def readLE (b : @& ByteArray) (offset width : Nat) : Nat := Id.run do
+  if offset + width > b.size then return 0
+  let mut acc : Nat := 0
+  let mut i : Nat := 0
+  while i < width do
+    acc := acc ||| (b[offset + i]!.toNat <<< (8 * i))
+    i := i + 1
+  return acc
 
 /-- Descriptor flags: another descriptor follows in the chain; the device may write to this buffer. -/
 def flagNext : Nat := 1
 def flagWrite : Nat := 2
 
-/-- One descriptor: a buffer's address and length, its flags, and the next descriptor in its chain. -/
+/-- Writes one 16-byte split-virtqueue descriptor in place into `s` at byte offset `off`. -/
+@[inline] def writeDescriptor (s : @& MutByteSlice) (off : UInt32)
+    (address : UInt64) (length : UInt32) (flags next : UInt16) : BaseIO Unit := do
+  s.setU64LE off address
+  s.setU32LE (off + 8) length
+  s.setU16LE (off + 12) flags
+  s.setU16LE (off + 14) next
+
+/-- One descriptor as a 16-byte `ByteArray`: address (8 B), length (4 B), flags (2 B), next (2 B). -/
 def descriptor (address : UInt64) (length : Nat) (flags next : Nat) : ByteArray :=
-  le address.toNat 8 ++ le length 4 ++ le flags 2 ++ le next 2
+  let l := length.toUInt32
+  let f := flags.toUInt16
+  let n := next.toUInt16
+  ((((((((((((((((ByteArray.emptyWithCapacity 16)
+    |>.push address.toUInt8)
+    |>.push (address >>> 8).toUInt8)
+    |>.push (address >>> 16).toUInt8)
+    |>.push (address >>> 24).toUInt8)
+    |>.push (address >>> 32).toUInt8)
+    |>.push (address >>> 40).toUInt8)
+    |>.push (address >>> 48).toUInt8)
+    |>.push (address >>> 56).toUInt8)
+    |>.push l.toUInt8)
+    |>.push (l >>> 8).toUInt8)
+    |>.push (l >>> 16).toUInt8)
+    |>.push (l >>> 24).toUInt8)
+    |>.push f.toUInt8)
+    |>.push (f >>> 8).toUInt8)
+    |>.push n.toUInt8)
+    |>.push (n >>> 8).toUInt8
 
 def descriptorSize : Nat := 16
 

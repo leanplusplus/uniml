@@ -370,29 +370,40 @@ partial def offered (rx : @& ByteArray) (i stop : USize) : UInt16 :=
     else if kind == 2 && size == 4 then rd16 rx (i + 2)
     else offered rx (i + size) stop
 
-/-- What is kept of the round trip, with one more of `sample` milliseconds taken in: as RFC 6298 has it,
-an eighth of the way towards the new one, and how far it strays a quarter of the way towards how far this
-one was off. The low sixteen bits are eight times the smoothed round trip and are never nothing once one
-is measured; the high sixteen are four times the straying. -/
-@[noinline] def measure (kept sample : UInt32) : UInt32 :=
+/-- Smoothed round-trip estimate (`smooth = 8 * SRTT`, `stray = 4 * RTTVAR` in ms), unboxed as two
+`UInt16` scalars by `compiler.unboxScalars` instead of bit-packing into a `UInt32`. -/
+structure Rtt where
+  smooth : UInt16 := 0
+  stray : UInt16 := 0
+  deriving Inhabited
+
+@[inline] def rdRtt (t : @& ByteArray) (off : USize) : Rtt :=
+  let raw := ld32 t (off + 52)
+  { smooth := raw.toUInt16, stray := (raw >>> 16).toUInt16 }
+
+@[inline] def wrRtt (t : ByteArray) (off : USize) (r : Rtt) : ByteArray :=
+  st32 t (off + 52) (r.smooth.toUInt32 ||| (r.stray.toUInt32 <<< 16))
+
+/-- Updates `rtt` with one sample of `sample` milliseconds (RFC 6298), returning an unboxed `Rtt`. -/
+@[noinline] def measure (rtt : Rtt) (sample : UInt32) : Rtt :=
   let sample := if sample > 8000 then 8000 else sample
-  let smooth := kept &&& 0xffff
-  let stray := kept >>> 16
+  let smooth := rtt.smooth.toUInt32
+  let stray := rtt.stray.toUInt32
   if smooth == 0 then
-    let smooth := sample <<< 3
-    ((sample <<< 1) <<< 16) ||| (if smooth == 0 then 1 else smooth)
+    let s := sample <<< 3
+    { smooth := (if s == 0 then 1 else s).toUInt16, stray := (sample <<< 1).toUInt16 }
   else
     let was := smooth >>> 3
     let off := if sample > was then sample - was else was - sample
     let stray := stray - (stray >>> 2) + off
     let smooth := smooth - (smooth >>> 3) + sample
-    ((if stray > 0xffff then 0xffff else stray) <<< 16) ||| (if smooth > 0xffff then 0xffff else if smooth == 0 then 1 else smooth)
+    { smooth := (if smooth > 0xffff then 0xffff else if smooth == 0 then 1 else smooth).toUInt16
+      stray := (if stray > 0xffff then 0xffff else stray).toUInt16 }
 
-/-- The wait before sending again, from what is kept of the round trip and how many times the wait has
-run out already. -/
-@[inline] def waitOf (cfg : @& Tuning) (kept : UInt32) (tries : UInt8) : UInt32 :=
-  let smooth := kept &&& 0xffff
-  let stray := kept >>> 16
+/-- The wait before sending again, from `rtt` and how many times the wait has run out already. -/
+@[inline] def waitOf (cfg : @& Tuning) (rtt : Rtt) (tries : UInt8) : UInt32 :=
+  let smooth := rtt.smooth.toUInt32
+  let stray := rtt.stray.toUInt32
   let once :=
     if smooth == 0 then cfg.wait
     else
@@ -405,11 +416,12 @@ run out already. -/
 @[inline] def place (i : USize) : USize := (i <<< 7) + 128
 @[inline] def placeOf (off : USize) : USize := (off - 128) >>> 7
 
-/-- Where the entry with this key is, looking on from place `i`; 0 when there is none. -/
-partial def find (t : @& ByteArray) (mask : USize) (k : UInt64) (i : USize) : USize :=
+/-- Where the entry with this key is, looking on from place `i`; `none` when there is none
+(unboxed as `_lean_ur_u8_us` by `compiler.unboxScalars`). -/
+partial def find (t : @& ByteArray) (mask : USize) (k : UInt64) (i : USize) : Option USize :=
   let off := place i
-  if rd8 t off == 0 then 0
-  else if ld64 t (off + 8) == k then off
+  if rd8 t off == 0 then none
+  else if ld64 t (off + 8) == k then some off
   else find t mask k ((i + 1) &&& mask)
 
 /-- The first free place from `i` on. The table is never more than half full. -/
@@ -573,7 +585,7 @@ acknowledges and its number, the window it gives, and `low`, the ten bits the co
   -- round trip, when it is a step or more. Less than that says nothing a setting does not say better.
   let steps := ((now >>> 6) - (low >>> 6)) &&& 15
   let timed := cfg.measures && steps != 0
-  let t := st32 (st32 t (off + 48) 0) (off + 52) (if timed then measure 0 (steps <<< 6) else 0)
+  let t := wrRtt (st32 t (off + 48) 0) off (if timed then measure {} (steps <<< 6) else {})
   let t := st64 t (off + 56) 0
   let t := st64 (st64 t (off + 64) 0) (off + 72) (if (low >>> 2) &&& (15 : UInt32) == 15 then (0 : UInt32) else (low >>> 2) &&& (15 : UInt32)).toUInt64
   let t := if timed then bump t 120 else t
@@ -634,27 +646,30 @@ acknowledges and its number, the window it gives, and `low`, the ten bits the co
     else loop cfg answers respond now rx next stop (bump t 24) (greet cfg rx (f + 54) (f + 34 + header) k seq now tx macHigh macLow rip rport)
   else
   let h := home cfg k
-  let known := find t mask k h
+  let known? := find t mask k h
   if flags &&& 0x04 != 0 then
     -- A reset is believed when it is exactly where the stream has got to.
-    if known != 0 && seq == ld32 t (known + 24) then loop cfg answers respond now rx next stop (bump (forget cfg t mask known) 48) tx
-    else loop cfg answers respond now rx next stop t tx
+    match known? with
+    | some known =>
+      if seq == ld32 t (known + 24) then loop cfg answers respond now rx next stop (bump (forget cfg t mask known) 48) tx
+      else loop cfg answers respond now rx next stop t tx
+    | none => loop cfg answers respond now rx next stop t tx
   else if flags &&& 0x10 == 0 then loop cfg answers respond now rx next stop (bump t 32) tx
   else
   -- The third packet of a handshake makes the entry, if its number is the cookie's and there is room.
   let tick := now >>> 16
   let theirs := (acked - 1) &&& 0xfffffc00
   let low := (acked - 1) &&& 0x3ff
-  let fresh := if known != 0 then false else genuine cfg k (seq - 1) tick theirs low
+  let fresh := if known?.isSome then false else genuine cfg k (seq - 1) tick theirs low
   let room := ld64 t 0 < ((1 : USize) <<< (cfg.slotBits - 1)).toUInt64
-  if known == 0 && !fresh then
+  if known?.isNone && !fresh then
     -- It belongs to nothing here: said so, unless told to keep quiet.
     if cfg.resetStrays then loop cfg answers respond now rx next stop (bump (bump t 32) 88) (emit cfg tx macHigh macLow rip rport 0x04 acked 0 false ByteArray.empty 0 0)
     else loop cfg answers respond now rx next stop (bump t 32) tx
-  else if known == 0 && !room then loop cfg answers respond now rx next stop (bump t 56) tx
+  else if known?.isNone && !room then loop cfg answers respond now rx next stop (bump t 56) tx
   else
-  let off := if known != 0 then known else vacant t mask h
-  let t := if known != 0 then t else admit cfg t off k acked seq (rd16 rx (f + 48)) low macHigh macLow now
+  let off := match known? with | some known => known | none => vacant t mask h
+  let t := if known?.isSome then t else admit cfg t off k acked seq (rd16 rx (f + 48)) low macHigh macLow now
   let state := rd8 t off
   let sent := ld32 t (off + 16)
   let was := ld32 t (off + 20)
@@ -669,7 +684,7 @@ acknowledges and its number, the window it gives, and `low`, the ten bits the co
   let sent := if sent - was < unacked - was then unacked else sent
   -- The peer's window, shut until now, is open, and the one byte that was tried against it is not
   -- acknowledged: it was not taken, and sending goes on from it.
-  let reopened := known != 0 && !moved && rd16 t (off + 36) == 0 && rd16 rx (f + 48) != 0 && sent - unacked == 1
+  let reopened := known?.isSome && !moved && rd16 t (off + 36) == 0 && rd16 rx (f + 48) != 0 && sent - unacked == 1
   let sent := if reopened then unacked else sent
   let fin := flags &&& 0x01 != 0
   if seq != expected then
@@ -759,7 +774,7 @@ acknowledges and its number, the window it gives, and `low`, the ten bits the co
   -- The round trip. One byte at a time is timed: the first of something sent for the first time. When an
   -- acknowledgement passes it, how long that took is taken in; if anything is sent again meanwhile the
   -- timing is dropped, since which sending was acknowledged cannot then be told.
-  let kept := ld32 t (off + 52)
+  let kept := rdRtt t off
   let timing := marks &&& 4 != 0 && !begins
   let timed := ld32 t (off + 64)
   let passed := cfg.measures && timing && moved && unacked - was > timed - was
@@ -807,7 +822,7 @@ acknowledges and its number, the window it gives, and `low`, the ten bits the co
     let t := st32 (st32 (st32 t (off + 24) expected) (off + 28) first) (off + 32) top
     let t := wr16 t (off + 36) (rd16 rx (f + 48))
     let t := st32 t (off + 48) own
-    let t := if passed then st32 t (off + 52) kept else t
+    let t := if passed then wrRtt t off kept else t
     let t := st32 (st32 t (off + 56) which) (off + 60) number
     -- What few frames change is written only when it has changed.
     let t := if starts then st32 t (off + 64) timed else t
@@ -857,7 +872,7 @@ partial def sweep (cfg : @& Tuning) (answers : @& Array ByteArray) (now : UInt32
       let to := if to == sent && rd16 t (off + 36) == 0 then sent + 1 else to
       let tx := if to != sent then segmentsOf cfg answers which tx macHigh macLow rip rport expected first size mss sent to else tx
       let top := ld32 t (off + 32)
-      let t := st32 (st32 t (off + 16) to) (off + 4) (now + waitOf cfg (ld32 t (off + 52)) 0)
+      let t := st32 (st32 t (off + 16) to) (off + 4) (now + waitOf cfg (rdRtt t off) 0)
       let t := if to - unacked > top - unacked then st32 t (off + 32) to else t
       sweep cfg answers now mask onward (left - 1) t tx
     else if state == 1 && unacked == sent then
@@ -866,7 +881,7 @@ partial def sweep (cfg : @& Tuning) (answers : @& Array ByteArray) (now : UInt32
       let tx := emit cfg tx macHigh macLow rip rport 0x11 sent expected false ByteArray.empty 0 0
       let t := wr8 (wr8 (wr8 t off 2) (off + 1) ((rd8 t (off + 1) &&& 1) ||| 2)) (off + 2) 0
       let t := st32 (st32 (st32 t (off + 16) (sent + 1)) (off + 28) sent) (off + 32) (sent + 1)
-      let t := st32 t (off + 4) (now + waitOf cfg (ld32 t (off + 52)) 0)
+      let t := st32 t (off + 4) (now + waitOf cfg (rdRtt t off) 0)
       sweep cfg answers now mask onward (left - 1) t tx
     else if unacked == sent || tries ≥ cfg.tries then
       -- Nothing was owed and nothing came, or what was owed was sent again often enough: given up.
@@ -879,7 +894,7 @@ partial def sweep (cfg : @& Tuning) (answers : @& Array ByteArray) (now : UInt32
       let to := reach unacked unacked first size tail mss mss
       let to := if to - unacked ≤ sent - unacked then to else sent
       let tx := segmentsOf cfg answers which tx macHigh macLow rip rport expected first size mss unacked to
-      let wait := waitOf cfg (ld32 t (off + 52)) (tries + 1)
+      let wait := waitOf cfg (rdRtt t off) (tries + 1)
       -- Sending goes on from the end of what was just sent again: the rest of what was on its way is
       -- taken for lost with it, and follows as acknowledgements open the window.
       let t := st32 (wr8 (wr8 t (off + 1) (rd8 t (off + 1) &&& 0xf3)) (off + 2) (tries + 1)) (off + 4) (now + wait)

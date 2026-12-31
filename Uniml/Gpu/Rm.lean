@@ -65,8 +65,9 @@ structure World where
   floor : UInt64 := 0
   /-- Which megabyte of card memory the opening in the registers shows now. -/
   shown : UInt64 := 0xffffffffffffffff
-  /-- The processor reaches the opening itself, without asking the host for each four bytes. -/
-  direct : Bool := false
+  /-- Non-zero when the processor reaches the 1 MiB BAR0 opening (`0x00700000..0x007fffff`)
+  directly at this machine address via `Volatile.load32`/`store32`, without asking the host. -/
+  directBase : UInt64 := 0
   /-- Set in confidential mode. -/
   carrier : Option Carrier := none
   /-- In confidential mode: pages of card memory as this side last read or wrote them, and the
@@ -272,7 +273,7 @@ def peek (address : UInt64) : Job UInt32 := do
     return get32 (← pageOf address) (address &&& 0xfff).toNat
   let r ← opening address
   let w ← get
-  if w.direct then Hw.readDirect (w.card.registers + r.toUInt64) else w.card.read r
+  if w.directBase != 0 then Volatile.load32 (w.directBase + (r - 0x00700000).toUInt64) else w.card.read r
 
 def poke (address : UInt64) (value : UInt32) : Job Unit := do
   if (← get).carrier.isSome then
@@ -288,7 +289,7 @@ def poke (address : UInt64) (value : UInt32) : Job Unit := do
     return
   let r ← opening address
   let w ← get
-  if w.direct then Hw.writeDirect (w.card.registers + r.toUInt64) value else w.card.write r value
+  if w.directBase != 0 then Volatile.store32 (w.directBase + (r - 0x00700000).toUInt64) value else w.card.write r value
 
 /-- What the card itself has put at `address`. In ordinary mode a `peek`. In confidential mode
 it is read from the card, after what this side has written is sent, and the reading spoils it:
@@ -341,16 +342,17 @@ def clear (address : UInt64) (bytes : Nat) : Job Unit := do
       cleared := w.cleared.push (address, end_) }
     return
   let card := (← get).card
-  let direct := (← get).direct
+  let directBase := (← get).directBase
   let mut at_ := address
   let mut left := bytes
   for _ in [0:bytes / 0x100000 + 2] do
     if left == 0 then break
     let r ← opening at_
     let run := min left (0x100000 - (at_ &&& 0xfffff).toNat)
-    if direct then
+    if directBase != 0 then
+      let base := directBase + (r - 0x00700000).toUInt64
       for i in [0:run / 4] do
-        Hw.writeDirect (card.registers + r.toUInt64 + (4 * i).toUInt64) 0
+        Volatile.store32 (base + (4 * i).toUInt64) 0
     else
       for i in [0:run / 4] do
         card.write (r + (4 * i).toUInt32) 0

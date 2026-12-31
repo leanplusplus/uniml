@@ -25,9 +25,13 @@ def main : IO UInt32 := do
   -- Tls.ChaCha20
   let rot := Tls.ChaCha20.rotl 0x12345678 7
   let cInit : @* Tls.ChaCha20.Words :=
-    ⟨0x3320646e61707865, 0x6b20657479622d32, 0x0000000200000001, 0x0000000400000003,
-     0x0000000600000005, 0x0000000800000007, 0x0000000900000000, 0x0000000b0000000a⟩
-  let cw := Tls.ChaCha20.blockWords cInit
+    ⟨0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+     1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 10, 11⟩
+  let cWork : @* Tls.ChaCha20.Words :=
+    ⟨0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩
+  let cDr := Tls.ChaCha20.doubleRound cWork
+  let cAdd := Tls.ChaCha20.addWords cDr cInit
+  let cw := Tls.ChaCha20.blockWords cAdd
   -- Tls.Poly1305
   let acc0 : @* Tls.Poly1305.Acc := ⟨0, 0, 0, 0, 0⟩
   let accR : @* Tls.Poly1305.Acc := ⟨3, 4, 5, 6, 7⟩

@@ -163,19 +163,19 @@ def need {α : Type} (x : Option α) (why : String) : Except String α :=
   | some a => .ok a
   | none => .error why
 
-/-- A list of extensions as their numbers and bodies; nothing if it is not one, or one comes twice. -/
-def extensionsOf (b : ByteArray) : Option (Array (Nat × ByteArray)) :=
-  go (Cursor.of b) #[] (b.size / 4 + 1)
+/-- A list of extensions as their numbers and zero-copy `ByteSpan` bodies; nothing if malformed or duplicated. -/
+def extensionsOf (b : @& ByteArray) (s : ByteSpan) : Option (Array (USize × ByteSpan)) :=
+  go b s #[] (s.len.toNat / 4 + 1)
 where
-  go (c : Cursor) (found : Array (Nat × ByteArray)) : Nat → Option (Array (Nat × ByteArray))
-    | 0 => if c.done then some found else none
+  go (b : @& ByteArray) (c : Cursor) (found : Array (USize × ByteSpan)) : Nat → Option (Array (USize × ByteSpan))
+    | 0 => if Cursor.done c then some found else none
     | fuel + 1 =>
-      if c.done then some found
-      else match c.number 2 with
+      if Cursor.done c then some found
+      else match Cursor.number b c 2 with
         | none => none
-        | some (kind, c) => match c.framed 2 with
+        | some (kind, c) => match Cursor.framed b c 2 with
           | none => none
-          | some (body, c) => if found.any (·.1 == kind) then none else go c (found.push (kind, body)) fuel
+          | some (body, c) => if found.any (·.1 == kind) then none else go b c (found.push (kind, body)) fuel
 
 /-- What a server sends in place of its random bytes to ask for a new start (RFC 8446, 4.1.3). -/
 def helloRetry : ByteArray := Sha256.hash "HelloRetryRequest".toUTF8
@@ -187,27 +187,30 @@ ours come the keys the rest of the handshake is sealed with. -/
 def onServerHello (c : Client) (whole body : ByteArray) : Except String Client := do
   let (version, random, session, suite, compression, extensions) ← need (do
     let cur := Cursor.of body
-    let (version, cur) ← cur.number 2
-    let (random, cur) ← cur.take 32
-    let (session, cur) ← cur.framed 1
-    let (suite, cur) ← cur.number 2
-    let (compression, cur) ← cur.number 1
-    let (extensions, cur) ← cur.framed 2
-    if !cur.done then none
-    pure (version, random, session, suite, compression, ← extensionsOf extensions)) "a first message from the server that cannot be read"
-  if random == helloRetry then throw "the server asked to begin again with other parameters, and there are no others"
+    let (version, cur) ← Cursor.number body cur 2
+    let (random, cur) ← Cursor.take cur 32
+    let (session, cur) ← Cursor.framed body cur 1
+    let (suite, cur) ← Cursor.number body cur 2
+    let (compression, cur) ← Cursor.number body cur 1
+    let (extSpan, cur) ← Cursor.framed body cur 2
+    if !Cursor.done cur then none
+    pure (version, random, session, suite, compression, ← extensionsOf body extSpan)) "a first message from the server that cannot be read"
+  let retry := helloRetry
+  if ByteSpan.eqBytes body random retry (ByteSpan.whole retry) then
+    throw "the server asked to begin again with other parameters, and there are no others"
   if version != 0x0303 || compression != 0 || !session.isEmpty then throw "a first message from the server that is not TLS 1.3's"
   if suite != 0x1303 then throw "the server chose a cipher that was not offered"
   if extensions.size != 2 then throw "the server's first message carries what it may not"
   let chosen ← need (extensions.find? (·.1 == 43)) "the server did not choose TLS 1.3"
-  if chosen.2 != u16 0x0304 then throw "the server did not choose TLS 1.3"
+  let tls13 := u16 0x0304
+  if !ByteSpan.eqBytes body chosen.2 tls13 (ByteSpan.whole tls13) then throw "the server did not choose TLS 1.3"
   let share ← need (extensions.find? (·.1 == 51)) "the server sent no half of the key exchange"
   let peer ← need (do
-    let cur := Cursor.of share.2
-    let (group, cur) ← cur.number 2
-    let (peer, cur) ← cur.framed 2
-    if group != 0x001d || peer.size != 32 || !cur.done then none
-    pure peer) "the server's half of the key exchange is not X25519's"
+    let cur := share.2
+    let (group, cur) ← Cursor.number body cur 2
+    let (peerSpan, cur) ← Cursor.framed body cur 2
+    if group != 0x001d || peerSpan.size != 32 || !Cursor.done cur then none
+    pure (ByteSpan.toByteArray body peerSpan)) "the server's half of the key exchange is not X25519's"
   let shared := X25519.x25519 c.key peer
   -- A point of small order gives nothing, whatever the key: nobody honest sends one.
   if Secret.equal shared zeros32 then throw "a key exchange that came to nothing"
@@ -222,22 +225,23 @@ def onServerHello (c : Client) (whole body : ByteArray) : Except String Client :
     writing := Keys.of (derive handshake "c hs traffic" hash) }
 
 /-- The certificates in the server's Certificate message, its own first. -/
-def certificatesOf (body : ByteArray) : Option (Array ByteArray) := do
+def certificatesOf (body : @& ByteArray) : Option (Array ByteArray) := do
   let cur := Cursor.of body
-  let (context, cur) ← cur.framed 1
-  let (list, cur) ← cur.framed 3
-  if !context.isEmpty || !cur.done then none
-  go (Cursor.of list) #[] (list.size / 5 + 1)
+  let (context, cur) ← Cursor.framed body cur 1
+  let (list, cur) ← Cursor.framed body cur 3
+  if !context.isEmpty || !Cursor.done cur then none
+  go body list #[] (list.len.toNat / 5 + 1)
 where
-  go (c : Cursor) (found : Array ByteArray) : Nat → Option (Array ByteArray)
-    | 0 => if c.done then some found else none
+  go (b : @& ByteArray) (c : Cursor) (found : Array ByteArray) : Nat → Option (Array ByteArray)
+    | 0 => if Cursor.done c then some found else none
     | fuel + 1 =>
-      if c.done then some found
-      else match c.framed 3 with
+      if Cursor.done c then some found
+      else match Cursor.framed b c 3 with
         | none => none
-        | some (certificate, c) => match c.framed 2 with
+        | some (certificate, c) => match Cursor.framed b c 2 with
           -- Nothing was asked for with a certificate, so nothing may come with one.
-          | some (extras, c) => if extras.isEmpty then go c (found.push certificate) fuel else none
+          | some (extras, c) =>
+            if extras.isEmpty then go b c (found.push (ByteSpan.toByteArray b certificate)) fuel else none
           | none => none
 
 /-- What the server signs to prove it holds its certificate's key: a fixed opening and the hash of every
@@ -252,13 +256,15 @@ def onMessage (c : Client) (kind : UInt8) (whole body : ByteArray) : Except Stri
   | .handshake, .extensions, 8 => do
     let extensions ← need (do
       let cur := Cursor.of body
-      let (list, cur) ← cur.framed 2
-      if !cur.done then none
-      extensionsOf list) "the server's extensions cannot be read"
+      let (list, cur) ← Cursor.framed body cur 2
+      if !Cursor.done cur then none
+      extensionsOf body list) "the server's extensions cannot be read"
+    let alpnHttp11 := framed16 (framed8 "http/1.1".toUTF8)
     for (number, value) in extensions do
       -- Only an answer to something offered may come: the name, the groups, what follows the handshake.
       if number == 16 then
-        if value != framed16 (framed8 "http/1.1".toUTF8) then throw "the server chose something other than HTTP/1.1"
+        if !ByteSpan.eqBytes body value alpnHttp11 (ByteSpan.whole alpnHttp11) then
+          throw "the server chose something other than HTTP/1.1"
       else if number != 0 && number != 10 then throw "the server sent an extension that was not offered"
     pure ({ c with awaited := .certificate, transcript := c.transcript ++ whole }, .empty)
   | .handshake, .certificate, 11 => do
@@ -268,12 +274,12 @@ def onMessage (c : Client) (kind : UInt8) (whole body : ByteArray) : Except Stri
   | .handshake, .verify, 15 => do
     let (algorithm, signature) ← need (do
       let cur := Cursor.of body
-      let (algorithm, cur) ← cur.number 2
-      let (signature, cur) ← cur.framed 2
-      if !cur.done then none
-      pure (algorithm, signature)) "the server's proof of its key cannot be read"
+      let (algorithm, cur) ← Cursor.number body cur 2
+      let (sigSpan, cur) ← Cursor.framed body cur 2
+      if !Cursor.done cur then none
+      pure (algorithm, ByteSpan.toByteArray body sigSpan)) "the server's proof of its key cannot be read"
     let said := proofOf c.transcript
-    let holds := match algorithm, c.serverKey with
+    let holds := match algorithm.toNat, c.serverKey with
       | 0x0804, some (.rsa key) => Rsa.verifyPss key (Sha256.hash said) signature
       | 0x0403, some (.p256 x y) => X509.ecdsaHolds Ecdsa.p256 x y (Sha256.hash said) signature
       | 0x0503, some (.p384 x y) => X509.ecdsaHolds Ecdsa.p384 x y (Sha512.hash384 said) signature

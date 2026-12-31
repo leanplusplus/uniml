@@ -1,8 +1,9 @@
 import Fast.Bytes
+import Init.Data.ByteSpan
 
 /-! Reading and writing what goes on a wire: numbers of a fixed width most significant byte first, runs of
-bytes with their length before them, and a place in a run of bytes that moves as things are read from it.
-A read that would run past the end gives nothing. -/
+bytes with their length before them, and a zero-copy `ByteSpan` cursor over a borrowed `ByteArray` that
+advances as fields are read without allocating sub-arrays. A read that would run past the end gives nothing. -/
 
 namespace Tls
 
@@ -18,30 +19,57 @@ def framed8 (b : ByteArray) : ByteArray := ByteArray.mk #[b.size.toUInt8] ++ b
 def framed16 (b : ByteArray) : ByteArray := u16 b.size ++ b
 def framed24 (b : ByteArray) : ByteArray := u24 b.size ++ b
 
-/-- A place in a run of bytes. -/
-structure Cursor where
-  bytes : ByteArray
-  pos : Nat
+/-- A zero-copy view `[off, off + len)` into a borrowed `ByteArray`. -/
+abbrev Cursor := ByteSpan
 
 namespace Cursor
 
-def of (b : ByteArray) : Cursor := ⟨b, 0⟩
+@[inline] def of (b : @& ByteArray) : Cursor := ByteSpan.whole b
 
-/-- Whether everything has been read. -/
-def done (c : Cursor) : Bool := c.pos ≥ c.bytes.size
+/-- Whether everything in this view has been read. -/
+@[inline] def done (c : @& Cursor) : Bool := c.isEmpty
 
-def take (c : Cursor) (n : Nat) : Option (ByteArray × Cursor) :=
-  if c.pos + n > c.bytes.size then none else some (c.bytes.extract c.pos (c.pos + n), { c with pos := c.pos + n })
+/-- Splits off the next `n` bytes as a zero-copy `ByteSpan`, unboxed with zero heap allocation. -/
+@[inline] def take (c : @& Cursor) (n : USize) : Option (ByteSpan × Cursor) :=
+  c.take? n
 
-/-- A number of `width` bytes. -/
-def number (c : Cursor) (width : Nat) : Option (Nat × Cursor) := do
-  let (b, c) ← c.take width
-  pure (b.foldl (fun n x => n * 256 + x.toNat) 0, c)
+private partial def readBELoop (b : @& ByteArray) (c : @& Cursor) (i width acc : USize) : USize :=
+  if i < width then
+    readBELoop b c (i + 1) width ((acc <<< 8) ||| (ByteSpan.getU8 b c i).toUSize)
+  else
+    acc
 
-/-- A run of bytes whose length comes before it in `width` bytes. -/
-def framed (c : Cursor) (width : Nat) : Option (ByteArray × Cursor) := do
-  let (n, c) ← c.number width
-  c.take n
+/-- A big-endian number of `width` bytes read directly from `b` with zero `ByteArray` allocation. -/
+def number (b : @& ByteArray) (c : @& Cursor) (width : USize) : Option (USize × Cursor) :=
+  if width ≤ c.len then
+    let newOff := c.off + width
+    if newOff < c.off then
+      none
+    else
+      let acc := readBELoop b c 0 width 0
+      some (acc, { off := newOff, len := c.len - width })
+  else
+    none
+
+/-- A length-prefixed run of bytes (`width`-byte big-endian length) as a zero-copy `ByteSpan`. -/
+def framed (b : @& ByteArray) (c : @& Cursor) (width : USize) : Option (ByteSpan × Cursor) :=
+  if width ≤ c.len then
+    let afterLen := c.off + width
+    if afterLen < c.off then
+      none
+    else
+      let rem := c.len - width
+      let n := readBELoop b c 0 width 0
+      if n ≤ rem then
+        let newOff := afterLen + n
+        if newOff < afterLen then
+          none
+        else
+          some ({ off := afterLen, len := n }, { off := newOff, len := rem - n })
+      else
+        none
+  else
+    none
 
 end Cursor
 end Tls

@@ -89,8 +89,11 @@ def blocks (message : @& ByteArray) (r : @& Acc) : Nat → Nat → @* Acc → @*
   let g4 : UInt64 := h4 + (g3 >>> 26) - 0x4000000
   -- All ones if the subtraction did not go under, and then the candidate is taken.
   let take : UInt64 := CT.barrier64 ((g4 >>> 63) - 1)
-  let pick (h g : UInt64) : UInt64 := CT.select64 take (g &&& mask) h
-  ⟨pick h0 g0, pick h1 g1, pick h2 g2, pick h3 g3, CT.select64 take g4 h4⟩
+  ⟨CT.select64 take (g0 &&& mask) h0,
+   CT.select64 take (g1 &&& mask) h1,
+   CT.select64 take (g2 &&& mask) h2,
+   CT.select64 take (g3 &&& mask) h3,
+   CT.select64 take g4 h4⟩
 
 /-- The 16-byte tag of `message` under a 32-byte one-time `key`. -/
 def tag (key message : @& ByteArray) : ByteArray :=

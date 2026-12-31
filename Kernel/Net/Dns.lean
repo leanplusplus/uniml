@@ -29,8 +29,6 @@ inductive Action where
   | transmit (frame : ByteArray)
   | done (answer : Answer)
 
-private def be16 (n : Nat) : ByteArray := ⟨#[(n / 256).toUInt8, n.toUInt8]⟩
-private def get16 (b : ByteArray) (i : Nat) : Nat := 256 * b[i]!.toNat + b[i+1]!.toNat
 private def lower (b : UInt8) : UInt8 := if 65 ≤ b && b ≤ 90 then b + 32 else b
 
 /-- Keep the labels length-delimited after case folding. A dot in a wire label therefore cannot
