@@ -18,7 +18,7 @@ of 200 ms). SYN and FIN go one at a time, as before, each with its own timer fro
 
 namespace Kernel.Net.Tcp
 
-open Internet (Peer)
+open Internet (Peer read16BE read32BE push16BE push32BE)
 
 def fin : UInt8 := 1
 def syn : UInt8 := 2
@@ -33,18 +33,6 @@ def maxEarly : Nat := 2048
 def maxEarlyBytes : Nat := 4 * 1024 * 1024
 /-- The most our own sending window is ever worth: more than can wait here to be sent. -/
 def maxFlight : Nat := 2 * maxQueued
-
-private def read16 (b : ByteArray) (i : Nat) : UInt16 :=
-  (b[i]!.toUInt16 <<< 8) ||| b[i+1]!.toUInt16
-
-private def read32 (b : ByteArray) (i : Nat) : UInt32 :=
-  ((read16 b i).toUInt32 <<< 16) ||| (read16 b (i+2)).toUInt32
-
-private def put16 (b : ByteArray) (v : UInt16) : ByteArray :=
-  b.push (v >>> 8).toUInt8 |>.push v.toUInt8
-
-private def put32 (b : ByteArray) (v : UInt32) : ByteArray :=
-  put16 (put16 b (v >>> 16).toUInt16) v.toUInt16
 
 structure Segment where
   src : UInt16
@@ -69,12 +57,12 @@ def Segment.length (s : Segment) : Nat :=
 def Segment.encode (s : Segment) : ByteArray :=
   let options := match s.mss with
     | none => ByteArray.empty
-    | some n => put16 (ByteArray.empty.push 2 |>.push 4) n
+    | some n => push16BE (ByteArray.empty.push 2 |>.push 4) n
   let options := match s.scale with
     | none => options
     | some k => options.push 1 |>.push 3 |>.push 3 |>.push k
-  let b := put32 (put32 (put16 (put16 .empty s.src) s.dst) s.seq) s.answer
-  let b := put32 (put16 (b.push ((5 + options.size / 4).toUInt8 <<< (4 : UInt8)) |>.push s.flags) s.window) 0
+  let b := push32BE (push32BE (push16BE (push16BE .empty s.src) s.dst) s.seq) s.answer
+  let b := push32BE (push16BE (b.push ((5 + options.size / 4).toUInt8 <<< (4 : UInt8)) |>.push s.flags) s.window) 0
   b ++ options ++ s.data
 
 /-- Length-delimited TCP options. A missing or zero length can never advance the cursor. -/
@@ -89,7 +77,7 @@ private def parseOptions (b : ByteArray) (stop : Nat) :
     if n < 2 || i + n > stop then none else
     if b[i]! == 2 then
       if n != 4 || mss.isSome then none else
-      let value := read16 b (i+2)
+      let value := read16BE b (i+2)
       if value == 0 then none else parseOptions b stop fuel (i+n) (some value) scale
     else if b[i]! == 3 then
       if n != 3 || scale.isSome then none else
@@ -102,8 +90,8 @@ def Segment.decode? (b : ByteArray) : Option Segment := do
   let header := (b[12]!.toNat >>> 4) * 4
   if header < 20 || header > b.size then none else
   let (mss, scale) ← parseOptions b header 41 20 none none
-  return { src := read16 b 0, dst := read16 b 2, seq := read32 b 4, answer := read32 b 8,
-           flags := b[13]!, window := read16 b 14, mss, scale, data := b.extract header b.size }
+  return { src := read16BE b 0, dst := read16BE b 2, seq := read32BE b 4, answer := read32BE b 8,
+           flags := b[13]!, window := read16BE b 14, mss, scale, data := b.extract header b.size }
 
 structure Key where
   ip : ByteArray

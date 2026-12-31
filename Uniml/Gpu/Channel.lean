@@ -143,8 +143,6 @@ def Session.channel (s : Session) (e : Engine) (id : UInt32) (privileged : Bool)
   discard <| make s.client deviceHandle handle 0xc86f p
   return handle
 
--- TODO(lean4#12): remove once `OwnershipCheck.lean` handles control-flow merge false positives on `Session.state`.
-set_option compiler.ownership.check false in
 /-- Hands the firmware the engine's state for a channel: buffers made or found, mapped into the
 session's space from `from_` up, two megabytes apart. `first`: every buffer is made new, and the ones
 for all channels are remembered in the answer. -/

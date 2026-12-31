@@ -1,3 +1,4 @@
+import Init.Data.MutByteSlice
 import Kernel.Hw
 import Kernel.Virtq
 import Kernel.Net.Flat
@@ -10,42 +11,34 @@ How it is fast where the firmware's driver is not. The firmware's takes one fram
 host about every frame, each way. Here:
 
 * The buffers are set up once and never move: descriptor `i` is buffer `i`, for good, in each direction.
-* `receive` takes everything the card has finished with in one go and copies each frame once, into the
-  array the stack reads, with its length before it; then gives all those buffers back and tells the host
-  once.
-* `transmit` copies every frame the stack wrote into the next buffers in turn and tells the host once,
-  and not even once when the card says it is already looking (`tell`).
-* Nothing is allocated in either: what is read from the shared memory is read into arrays that are there
-  already.
+* `receive` reads the device's used ring directly via `MutByteSlice`, wraps each RX slot in a linear
+  `@* DmaBuf`, copies valid frames once into `batch` (`Hw.loadFrame`), and reposts the buffer straight
+  back into the available ring with zero `scratch` bounce copies and zero heap allocations.
+* `transmit` copies every frame the stack wrote into the next TX `@* DmaBuf` slots in turn, updates
+  descriptor lengths directly via `MutByteSlice`, and tells the host once — or not at all when the card
+  says it is already looking (`tell`).
 
 The host, which is the other end of the shared memory. It can write anything there at any time, and an
 honest one writes there all the time: a queue's position is two bytes that the other side changes while
 this side reads, so each is read and written in one go (`Hw.load16`, `Hw.store16`), never as two bytes one
-after the other. So what is read from it is read once into this program's own memory and only that copy
-is looked at: the count
-of what the card has finished is cut to the queue's size, a buffer's number is taken modulo the size, a
-length is cut to the buffer's. Descriptors are never read back. What the host can do by lying is lose
-or spoil frames, which it can do anyway. No feature is asked for that would have the card hand over a
-frame unfinished (no checksum or segmentation left to this end, no frame across several buffers).
+after the other. The count of what the card has finished is cut to the queue's size, a buffer's number is
+taken modulo the size, and a length is cut to the buffer's. Descriptors are never read back. What the host
+can do by lying is lose or spoil frames, which it can do anyway. No feature is asked for that would have
+the card hand over a frame unfinished (no checksum or segmentation left to this end, no frame across
+several buffers).
 
 Not done: more than one pair of queues; frames longer than one buffer. -/
 
 namespace Kernel.Net.VirtioNet
 
 open Kernel
-open Kernel.Net.Flat (rd8 rd16 ld32 st32 wr8 wr16)
+open Kernel.Net.Flat (rd16)
 
 /-- Bytes to a buffer: the card's twelve of its own, then a frame, with room to spare. -/
 def stride : USize := 2048
 
 /-- What the card puts before each frame, and wants before each one sent: twelve bytes, all nothing here. -/
 def header : USize := 12
-
-@[inline] def le16 (b : @& ByteArray) (i : USize) : UInt16 :=
-  (rd8 b i).toUInt16 ||| ((rd8 b (i + 1)).toUInt16 <<< 8)
-
-@[inline] def putLe16 (b : ByteArray) (i : USize) (v : UInt16) : ByteArray :=
-  wr8 (wr8 b i v.toUInt8) (i + 1) (v >>> 8).toUInt8
 
 /-- What does not change once the card is set up. -/
 structure Card where
@@ -67,7 +60,7 @@ structure Card where
   macLow : UInt32
   deriving Inhabited
 
-/-- What changes: how far each ring has been used, by this end's own count. -/
+/-- What changes: how far each ring has been used, by this end's own count (8 pure scalar fields <= 16). -/
 structure Rings where
   /-- Receive: finished entries taken so far, and buffers offered so far. -/
   taken : UInt16 := 0
@@ -85,10 +78,6 @@ structure Rings where
   how long this end stood waiting for the other to take frames. -/
   waits : UInt64 := 0
   deriving Inhabited
-
-/-- An array to read the shared memory into: room for one queue's ring of finished entries, then for the
-numbers of the buffers given back. -/
-def scratchFor (card : Card) : ByteArray := Flat.zeros (card.size.toNat * 10 + 16)
 
 /-- The parts of a virtio card, found through the chain of capabilities in its configuration: where its
 common registers are, where the host is told, by how much a queue's number is multiplied there, and where
@@ -142,25 +131,31 @@ def queue (p : Parts) (number : UInt16) (wanted : USize) (writes : Bool) :
   let tables ← Hw.alloc layout.bytes.toUSize
   let buffers ← Hw.alloc (size * stride)
   if tables == 0 || buffers == 0 then return none
-  -- Descriptor `i` is buffer `i`. For receive each is the whole buffer, for the card to write; for
-  -- transmit the length is set when a frame is put there.
-  let descriptors := (List.range size.toNat).foldl (fun out i =>
-    out ++ Virtq.descriptor (buffers + (i.toUSize * stride).toUInt64) (if writes then stride.toNat else header.toNat)
-      (if writes then Virtq.flagWrite else 0) 0) ByteArray.empty
-  Hw.store (tables + layout.descriptors.toUInt64) descriptors
-  -- The ring of what is offered: no interrupt wanted, and entry `i` naming buffer `i`.
-  let offered := (List.range size.toNat).foldl (fun out i => out ++ Virtq.le i 2) (Virtq.le 1 2 ++ Virtq.le 0 2)
-  Hw.store (tables + layout.available.toUInt64) offered
+  -- Descriptor `i` is buffer `i`, written directly into shared DMA memory via `MutByteSlice`.
+  let descBase := tables + layout.descriptors.toUInt64
+  let availBase := tables + layout.available.toUInt64
+  let usedBase := tables + layout.used.toUInt64
+  let descSlice := MutByteSlice.fromRawAddr descBase (size.toUInt32 * 16)
+  let availSlice := MutByteSlice.fromRawAddr availBase (4 + size.toUInt32 * 2)
+  availSlice.setU16LE 0 1
+  availSlice.setU16LE 2 0
+  let initLen : UInt32 := if writes then stride.toUInt32 else header.toUInt32
+  let initFlags : UInt16 := if writes then Virtq.flagWrite.toUInt16 else 0
+  let mut i : USize := 0
+  while i < size do
+    let idx32 := i.toUInt32
+    Virtq.writeDescriptor descSlice (idx32 * 16) (buffers + (i * stride).toUInt64) initLen initFlags 0
+    availSlice.setU16LE (4 + idx32 * 2) i.toUInt16
+    i := i + 1
   let place (register : UInt64) (address : UInt64) : BaseIO Unit := do
     Hw.write register 4 address.toUInt32
     Hw.write (register + 4) 4 (address >>> 32).toUInt32
-  place (c + 32) (tables + layout.descriptors.toUInt64)
-  place (c + 40) (tables + layout.available.toUInt64)
-  place (c + 48) (tables + layout.used.toUInt64)
+  place (c + 32) descBase
+  place (c + 40) availBase
+  place (c + 48) usedBase
   let where_ ← Hw.read (c + 30) 2
   Hw.write (c + 28) 2 1
-  return some (size, p.tell + (where_ * p.multiplier).toUInt64, tables + layout.available.toUInt64,
-               tables + layout.used.toUInt64, buffers, tables + layout.descriptors.toUInt64)
+  return some (size, p.tell + (where_ * p.multiplier).toUInt64, availBase, usedBase, buffers, descBase)
 
 /-- The card found, taken from the firmware, and made ready with one queue each way of up to `wanted`
 entries, every receive buffer offered. Nothing if there is no such card or it will not do. -/
@@ -212,69 +207,60 @@ back is 1 if the host was told. -/
     return 1
   else return 0
 
-/-! The two loops below, one turn a frame, are written as functions that call themselves with what
-changes as plain numbers. Written as `for` and `while` with variables, each turn made several small
-objects to carry the variables to the next, and at four million frames a second that was a quarter of
-the server's time. -/
-
-/-- The frames of the `count` finished entries copied out of `scratch` from the `k`-th on, into `batch`
-from `at_`, each buffer's number noted at `numbers` in `scratch` for giving back. -/
-partial def takeEach (card : @& Card) (count mask numbers k at_ : USize) (scratch batch : ByteArray) :
-    BaseIO (ByteArray × ByteArray × USize) :=
-  if k ≥ count then pure (scratch, batch, at_) else
-  let entry := k * 8
-  let buffer := (ld32 scratch entry).toUSize &&& mask
-  let said := (ld32 scratch (entry + 4)).toUSize
-  let length := (if said > stride then stride else said) - header
-  let scratch := putLe16 scratch (numbers + k * 2) buffer.toUInt16
-  -- A frame is at least an Ethernet header and no more than a buffer holds; anything else is skipped.
-  if said ≥ header + 14 && at_ + 2 + length ≤ batch.usize then do
-    let batch ← Hw.loadInto (card.rxBuffers + (buffer * stride + header).toUInt64) (wr16 batch at_ length.toUInt16) (at_ + 2) length
-    takeEach card count mask numbers (k + 1) (at_ + 2 + length) scratch batch
-  else takeEach card count mask numbers (k + 1) at_ scratch batch
-
-/-- Everything the card has received since the last call, copied into `batch` as the stack takes it (two
-bytes of length, then the frame, one after another), and the buffers given back. `scratch` is from
-`scratchFor`. What comes back: the rings, `scratch`, `batch`, and how many bytes of `batch` are frames. -/
-def receive (card : @& Card) (rings : Rings) (scratch batch : ByteArray) : BaseIO (Rings × ByteArray × ByteArray × USize) := do
+/-- Everything the card has received since the last call, copied directly from the RX `@* DmaBuf` slots
+into `batch` (two bytes of length, then the frame, one after another) while reading `used` entries and
+reposting `avail` entries in place via `MutByteSlice` (zero `scratch` bounce copies, zero heap allocations). -/
+def receive (card : @& Card) (rings : Rings) (batch : ByteArray) : BaseIO (Rings × ByteArray × USize) := do
   let size := card.size
   let mask := size - 1
   -- How many more the card says it has finished: its word, read in one go (it changes as we look) and cut
   -- to what there can be.
   let claimed := ((← Hw.load16 (card.rxFinished + 2)) - rings.taken).toUSize
   let count := if claimed > size then size else claimed
-  if count == 0 then return (rings, scratch, batch, 0)
-  -- Those entries of the ring, copied out once: eight bytes each, a buffer's number and a length.
-  let first := rings.taken.toUSize &&& mask
-  let run := if count < size - first then count else size - first
-  let scratch ← Hw.loadInto (card.rxFinished + 4 + (first * 8).toUInt64) scratch 0 (run * 8)
-  let scratch ← if run < count then Hw.loadInto (card.rxFinished + 4) scratch (run * 8) ((count - run) * 8) else pure scratch
-  let numbers := size * 8
-  let (scratch, batch, at_) ← takeEach card count mask numbers 0 0 scratch batch
-  -- The same buffers offered again, in the places after those already offered, and the host told once.
-  let next := rings.given.toUSize &&& mask
-  let run := if count < size - next then count else size - next
-  Hw.storeFrom (card.rxOffered + 4 + (next * 2).toUInt64) scratch numbers (run * 2)
-  if run < count then Hw.storeFrom (card.rxOffered + 4) scratch (numbers + run * 2) ((count - run) * 2)
+  if count == 0 then return (rings, batch, 0)
+  let usedRing := MutByteSlice.fromRawAddr (card.rxFinished + 4) (size.toUInt32 * 8)
+  let availRing := MutByteSlice.fromRawAddr (card.rxOffered + 4) (size.toUInt32 * 2)
+  let batchCap := batch.usize
+  let takenBase := rings.taken.toUSize
+  let givenBase := rings.given.toUSize
+  let mut k : USize := 0
+  let mut at_ : USize := 0
+  while k < count do
+    let uSlot := ((takenBase + k) &&& mask).toUInt32
+    let buffer := (← usedRing.getU32LE (uSlot * 8)).toUSize &&& mask
+    let said := (← usedRing.getU32LE (uSlot * 8 + 4)).toUSize
+    let clamped := if said > stride then stride else said
+    let rxBuf ← DmaBuf.fromPa (card.rxBuffers + (buffer * stride).toUInt64)
+    if clamped ≥ header + 14 && at_ + 2 + (clamped - header) ≤ batchCap then
+      let length := clamped - header
+      Hw.loadFrame (DmaBuf.pa rxBuf + header.toUInt64) batch at_ length
+      at_ := at_ + 2 + length
+    let _repostedPa := rxBuf.intoPa
+    let aSlot := ((givenBase + k) &&& mask).toUInt32
+    availRing.setU16LE (aSlot * 2) buffer.toUInt16
+    k := k + 1
   let given := rings.given + count.toUInt16
   Hw.store16 (card.rxOffered + 2) given
   let told ← tell card.tellRx card.rxFinished 0
   return ({ rings with taken := rings.taken + count.toUInt16, given, frames := rings.frames + count.toUInt64,
-                       calls := rings.calls + told }, scratch, batch, at_)
+                       calls := rings.calls + told }, batch, at_)
 
 /-- The card asked how far it has got, up to `patience` times, while every buffer for sending is still
-with it. What comes back is how far, in the low sixteen bits, and above them how many times it was asked. -/
-partial def await (card : @& Card) (size : USize) (sent done : UInt16) (tries patience : UInt64) : BaseIO UInt64 :=
-  if (sent - done).toUSize < size || tries ≥ patience then pure ((tries <<< 16) ||| done.toUInt64) else do
-  let finished ← Hw.load16 (card.txFinished + 2)
-  -- Its word again: believed only if it is between what was known and what was sent.
-  let done := if (finished - done) ≤ (sent - done) then finished else done
-  if (sent - done).toUSize ≥ size then Hw.pause
-  await card size sent done (tries + 1) patience
+with it. Returns `(done, tries)` unboxed via `compiler.unboxScalars` (zero bit-packing, zero heap allocs). -/
+def await (card : @& Card) (size : USize) (sent done : UInt16) (patience : UInt64) : BaseIO (UInt16 × UInt64) := do
+  let mut done := done
+  let mut tries : UInt64 := 0
+  while (sent - done).toUSize ≥ size && tries < patience do
+    let finished ← Hw.load16 (card.txFinished + 2)
+    -- Its word again: believed only if it is between what was known and what was sent.
+    if (finished - done) ≤ (sent - done) then done := finished
+    if (sent - done).toUSize ≥ size then Hw.pause
+    tries := tries + 1
+  return (done, tries)
 
 /-- The end of a sending: the card told of what is queued and not yet told of, how far it has got asked
 for next time, and the rings as they now are. -/
-def closeOut (card : @& Card) (rings : Rings) (sent done told : UInt16) (dropped frames waits calls : UInt64) : BaseIO Rings := do
+@[inline] def closeOut (card : @& Card) (rings : Rings) (sent done told : UInt16) (dropped frames waits calls : UInt64) : BaseIO Rings := do
   let calls ← if told != sent then do
       Hw.store16 (card.txOffered + 2) sent
       pure (calls + (← tell card.tellTx card.txFinished 1))
@@ -283,41 +269,53 @@ def closeOut (card : @& Card) (rings : Rings) (sent done told : UInt16) (dropped
   let done := if (finished - done) ≤ (sent - done) then finished else done
   return { rings with sent, done, dropped, frames, waits, calls }
 
-/-- The frames of `tx` from `o` to `stop` put into the card's buffers in turn. -/
-partial def giveEach (card : @& Card) (rings : Rings) (tx : @& ByteArray) (stop size mask : USize) (patience : UInt64)
-    (o : USize) (sent done told : UInt16) (dropped frames waits calls : UInt64) : BaseIO Rings :=
-  if o + 2 > stop then closeOut card rings sent done told dropped frames waits calls else
-  let length := (rd16 tx o).toUSize
-  if length < 14 || length > stride - header || o + 2 + length > stop then closeOut card rings sent done told dropped frames waits calls
-  else if (sent - done).toUSize ≥ size then do
-    -- Full. What is queued is handed over, and the card is waited for.
-    let calls ← if told != sent then do
+/-- The frames of `tx` from byte 8 to `stop` put into the card's TX `@* DmaBuf` slots in turn, scalarized
+to a flat zero-allocation loop by `compiler.scalarizeLoops` + `compiler.unboxScalars`. -/
+def giveEach (card : @& Card) (rings : Rings) (tx : @& ByteArray) (stop : USize) (patience : UInt64) : BaseIO Rings := do
+  let size := card.size
+  let mask := size - 1
+  let txDesc := MutByteSlice.fromRawAddr card.txDescriptors (size.toUInt32 * 16)
+  let mut o : USize := 8
+  let mut sent : UInt16 := rings.sent
+  let mut done : UInt16 := rings.done
+  let mut told : UInt16 := rings.sent
+  let mut dropped : UInt64 := rings.dropped
+  let mut frames : UInt64 := rings.frames
+  let mut waits : UInt64 := rings.waits
+  let mut calls : UInt64 := rings.calls
+  while o + 2 ≤ stop do
+    let length := (rd16 tx o).toUSize
+    if length < 14 || length > stride - header || o + 2 + length > stop then break
+    if (sent - done).toUSize ≥ size then
+      -- Full. What is queued is handed over, and the card is waited for.
+      if told != sent then
         Hw.store16 (card.txOffered + 2) sent
-        pure (calls + (← tell card.tellTx card.txFinished 1))
-      else pure calls
-    let got ← await card size sent done 0 patience
-    let done := got.toUInt16
-    let waits := waits + (got >>> 16)
-    if (sent - done).toUSize ≥ size then giveEach card rings tx stop size mask patience (o + 2 + length) sent done sent (dropped + 1) frames waits calls
-    else giveEach card rings tx stop size mask patience o sent done sent dropped frames waits calls
-  else do
-    let buffer := sent.toUSize &&& mask
-    Hw.storeFrom (card.txBuffers + (buffer * stride + header).toUInt64) tx (o + 2) length
-    Hw.store32 (card.txDescriptors + (buffer * 16 + 8).toUInt64) (header + length).toUInt32
-    giveEach card rings tx stop size mask patience (o + 2 + length) (sent + 1) done told dropped (frames + 1) waits calls
+        calls := calls + (← tell card.tellTx card.txFinished 1)
+        told := sent
+      let (done', tries) ← await card size sent done patience
+      done := done'
+      waits := waits + tries
+    if (sent - done).toUSize ≥ size then
+      dropped := dropped + 1
+      o := o + 2 + length
+    else
+      let buffer := sent.toUSize &&& mask
+      let txBuf ← DmaBuf.fromPa (card.txBuffers + (buffer * stride).toUInt64)
+      Hw.storeFrom (DmaBuf.pa txBuf + header.toUInt64) tx (o + 2) length
+      let _postedPa := txBuf.intoPa
+      txDesc.setU32LE (buffer.toUInt32 * 16 + 8) (header + length).toUInt32
+      sent := sent + 1
+      frames := frames + 1
+      o := o + 2 + length
+  closeOut card rings sent done told dropped frames waits calls
 
 /-- Every frame the stack wrote to `tx` (from its ninth byte to where its first eight say) put into the
 card's buffers in turn, and the host told once. When every buffer is still with the card it is waited
 for, asking `patience` times how far the card has got (some tens of milliseconds as it is set); what
-cannot be sent then is dropped and counted, and the stack will send it again. A stack that writes more
-in one go than the card has buffers leans on this wait: a frame dropped here costs its connection a
-timer. -/
-def transmit (card : @& Card) (rings : Rings) (scratch : ByteArray) (tx : @& ByteArray) (patience : UInt64 := 400000) :
-    BaseIO (Rings × ByteArray) := do
+cannot be sent then is dropped and counted, and the stack will send it again. -/
+def transmit (card : @& Card) (rings : Rings) (tx : @& ByteArray) (patience : UInt64 := 400000) : BaseIO Rings := do
   let stop := Flat.written tx
-  if stop ≤ 8 then return (rings, scratch)
-  let rings ← giveEach card rings tx stop card.size (card.size - 1) patience 8 rings.sent rings.done rings.sent
-    rings.dropped rings.frames rings.waits rings.calls
-  return (rings, scratch)
+  if stop ≤ 8 then return rings
+  giveEach card rings tx stop patience
 
 end Kernel.Net.VirtioNet

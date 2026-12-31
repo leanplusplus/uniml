@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Proofs, Zero-Copy IR, Hosted Tests & QEMU Boot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install QEMU & OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ovmf \
+            qemu-system-x86
+
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+          sh /tmp/elan-init.sh -y --default-toolchain none
+          rm -f /tmp/elan-init.sh
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Check layer boundaries
+        run: scripts/check-boundaries
+
+      - name: Build proofs, libraries & executables
+        run: |
+          lake build Mini.Run Proofs Kernel.VsockProofs
+          lake build
+
+      - name: Audit zero-copy & unboxed C IR
+        run: python3 scripts/check-zerocopy-ir.py
+
+      - name: Run hosted unit, crypto & minimal-runtime tests
+        run: |
+          .lake/build/bin/mini-test
+          .lake/build/bin/rt-test
+          .lake/build/bin/big-test
+          .lake/build/bin/kernel-test
+          .lake/build/bin/driver-test
+          .lake/build/bin/vsock-test
+          .lake/build/bin/nsm-test
+          .lake/build/bin/net-tcp-test
+          .lake/build/bin/net-route-test
+          .lake/build/bin/net-dns-test
+          .lake/build/bin/demo-test
+          cat Tls/vectors.txt Tls/hpke.txt Tls/handshakes.txt | .lake/build/bin/tls-test
+          .lake/build/bin/crypto-check
+          .lake/build/bin/model-check
+          .lake/build/bin/crypto-check-efi
+          scripts/build-min rt-test
+          diff -u <(.lake/build/bin/rt-test) <(.lake/build/bin/rt-test-min)
+          scripts/build-min big-test
+          diff -u <(.lake/build/bin/big-test) <(.lake/build/bin/big-test-min)
+
+      - name: Build & boot bare-metal x86-64 images under QEMU
+        run: |
+          scripts/build-bare hello
+          scripts/run-qemu .lake/build/bare/hello.bzImage
+          scripts/build-bare faultcheck
+          scripts/check-protection bzImage
+          scripts/build-bare silo-os
+
+      - name: Build UEFI/TDX images & boot VirtioNet guest under QEMU/OVMF
+        run: |
+          scripts/build-efi dev tdx-os
+          scripts/build-efi dev crypto-check-efi
+          scripts/build-efi tdx gpu-probe
+          scripts/build-efi tdx gpu-boot
+          scripts/test-efi dev

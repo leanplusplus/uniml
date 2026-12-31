@@ -191,6 +191,27 @@ private partial def loop {σ κ : Type} (cfg : Internet.Config) (port : UInt16) 
     Efi.idle
     loop cfg port service datagrams card s lastTick quiet asked
 
+private def serveReady {σ κ : Type} (port : UInt16) (service : Service σ κ) (state : σ)
+    (datagrams : Option Datagrams) (card : Option Wire.Own) (mac : ByteArray) (mss : UInt16) : IO UInt32 := do
+  if mac.size != 6 then
+    Platform.write "silo: no network: no card this program drives, and none the firmware does\n".toUTF8
+    return 2
+  let cfg : Internet.Config := { mac }
+  let tcp : Tcp.Endpoint := { listenPort := port, mss }
+  -- Announce the static IPv4 address at link-up (RFC 5227). Routers can
+  -- deliver an inbound connection immediately, before the first ARP lookup.
+  let announce := match Internet.solicit cfg cfg.ipv4 with
+    | some announcement => #[announcement]
+    | none => #[]
+  let card ← transmit card announce
+  match datagrams with
+  | some _ =>
+    Platform.write s!"silo: Ethernet ready, serving TCP and UDP {port}\n".toUTF8
+    loop cfg port service datagrams card { state, tcp } 0 0 0
+  | none =>
+    Platform.write s!"silo: Ethernet ready, serving TCP {port}\n".toUTF8
+    loop cfg port service none card { state, tcp } 0 0 0
+
 /-- Brings the network up and serves `service` on TCP port `port` for as long as the machine runs. `state`
 is what the service starts with. With `datagrams`, UDP to the same port is answered too. Returns only if
 the machine has no card to serve on, with the status to stop with. -/
@@ -198,26 +219,15 @@ def serve {σ κ : Type} (port : UInt16) (service : Service σ κ) (state : σ)
     (datagrams : Option Datagrams := none) : IO UInt32 := do
   -- The card is this program's own to drive if it is one it knows; the firmware's driver otherwise.
   let (card, said) ← Wire.start
-  if card.isSome then Platform.write s!"silo: the network card is driven from here: {said}\n".toUTF8
-  else if said != "" then Platform.write s!"silo: the network card could not be brought up: {said}\n".toUTF8
-  let mac ← match card with
-    | some own => pure (Wire.mac own)
-    | none => Efi.mac
-  if mac.size != 6 then
-    Platform.write "silo: no network: no card this program drives, and none the firmware does\n".toUTF8
-    return 2
-  let cfg : Internet.Config := { mac }
-  -- How large a segment the network carries follows from the card.
-  let tcp : Tcp.Endpoint := match card.map Wire.around with
-    | some a => { listenPort := port, mss := a.mss }
-    | none => { listenPort := port }
-  -- Announce the static IPv4 address at link-up (RFC 5227). Routers can
-  -- deliver an inbound connection immediately, before the first ARP lookup.
-  let card ← match Internet.solicit cfg cfg.ipv4 with
-    | some announcement => transmit card #[announcement]
-    | none => pure card
-  let what := if datagrams.isSome then "TCP and UDP" else "TCP"
-  Platform.write s!"silo: Ethernet ready, serving {what} {port}\n".toUTF8
-  loop cfg port service datagrams card { state, tcp } 0 0 0
+  match card with
+  | some own =>
+    Platform.write s!"silo: the network card is driven from here: {said}\n".toUTF8
+    let mac := Wire.mac own
+    let mss := (Wire.around own).mss
+    serveReady port service state datagrams (some own) mac mss
+  | none =>
+    if said != "" then Platform.write s!"silo: the network card could not be brought up: {said}\n".toUTF8
+    let mac ← Efi.mac
+    serveReady port service state datagrams none mac 1460
 
 end Kernel.Net

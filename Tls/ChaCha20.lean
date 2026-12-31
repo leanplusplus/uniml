@@ -1,31 +1,55 @@
 import Fast.Bytes
 import Init.Data.CT
 
-/-! ChaCha20 (RFC 8439): the block function on sixteen 32-bit words in variables, and the stream it makes
-laid over a message eight bytes at a time. Additions, rotations and exclusive-ors only: nothing here
-depends on the key or the message but the values computed. -/
+/-! ChaCha20 (RFC 8439): the block function directly on sixteen 32-bit state words (`Words`, 64 B),
+returning an unboxed 16×`UInt32` `Keystream` (`16 == maxUnboxFields`), and laying the keystream over a
+message eight bytes at a time with zero per-block heap allocations. Additions, rotations and exclusive-ors
+only: nothing here depends on the key or the message but the values computed. -/
 
 namespace Tls.ChaCha20
 
-@[secret, inline] private def lo32 (p : UInt64) : UInt32 := p.toUInt32
-@[secret, inline] private def hi32 (p : UInt64) : UInt32 := (p >>> 32).toUInt32
-@[secret, inline] private def pack32 (lo hi : UInt32) : UInt64 := lo.toUInt64 ||| (hi.toUInt64 <<< 32)
-
-/-- The sixteen 32-bit ChaCha20 words packed into eight 64-bit limbs (64 B) so all 16 words fit in scalar GPRs. -/
+/-- The sixteen 32-bit ChaCha20 state words (64 B). -/
 @[secret]
 structure Words where
-  p01 : UInt64
-  p23 : UInt64
-  p45 : UInt64
-  p67 : UInt64
-  p89 : UInt64
-  p1011 : UInt64
-  p1213 : UInt64
-  p1415 : UInt64
+  w0 : UInt32
+  w1 : UInt32
+  w2 : UInt32
+  w3 : UInt32
+  w4 : UInt32
+  w5 : UInt32
+  w6 : UInt32
+  w7 : UInt32
+  w8 : UInt32
+  w9 : UInt32
+  w10 : UInt32
+  w11 : UInt32
+  w12 : UInt32
+  w13 : UInt32
+  w14 : UInt32
+  w15 : UInt32
+
+/-- Declassified 64-byte ChaCha20 block output (16 × `UInt32` == `maxUnboxFields`, unboxed in registers/struct). -/
+structure Keystream where
+  w0 : UInt32
+  w1 : UInt32
+  w2 : UInt32
+  w3 : UInt32
+  w4 : UInt32
+  w5 : UInt32
+  w6 : UInt32
+  w7 : UInt32
+  w8 : UInt32
+  w9 : UInt32
+  w10 : UInt32
+  w11 : UInt32
+  w12 : UInt32
+  w13 : UInt32
+  w14 : UInt32
+  w15 : UInt32
 
 @[secret, inline] def rotl (x : UInt32) (n : @pub UInt32) : UInt32 := (x <<< n) ||| (x >>> (32 - n))
 
-/-- A quarter round, on four of the words, handed on. -/
+/-- A quarter round on four 32-bit words, handed on. -/
 @[inline] def quarter {α : Type} (a b c d : UInt32) (k : UInt32 → UInt32 → UInt32 → UInt32 → α) : α :=
   let a := a + b
   let d := rotl (d ^^^ a) 16
@@ -48,108 +72,38 @@ structure Words where
   let b := rotl (b ^^^ c) 7
   k a b c d
 
-@[secret] private partial def doubleRoundLoop (step : @pub UInt64) (w : @* Words) : @* Words :=
-  if step < 8 then
-    let w :=
-      if step < 1 then
-        qround (lo32 w.p01) (lo32 w.p45) (lo32 w.p89) (lo32 w.p1213) fun a b c d =>
-          { w with
-            p01 := pack32 a (hi32 w.p01), p45 := pack32 b (hi32 w.p45)
-            p89 := pack32 c (hi32 w.p89), p1213 := pack32 d (hi32 w.p1213) }
-      else if step < 2 then
-        qround (hi32 w.p01) (hi32 w.p45) (hi32 w.p89) (hi32 w.p1213) fun a b c d =>
-          { w with
-            p01 := pack32 (lo32 w.p01) a, p45 := pack32 (lo32 w.p45) b
-            p89 := pack32 (lo32 w.p89) c, p1213 := pack32 (lo32 w.p1213) d }
-      else if step < 3 then
-        qround (lo32 w.p23) (lo32 w.p67) (lo32 w.p1011) (lo32 w.p1415) fun a b c d =>
-          { w with
-            p23 := pack32 a (hi32 w.p23), p67 := pack32 b (hi32 w.p67)
-            p1011 := pack32 c (hi32 w.p1011), p1415 := pack32 d (hi32 w.p1415) }
-      else if step < 4 then
-        qround (hi32 w.p23) (hi32 w.p67) (hi32 w.p1011) (hi32 w.p1415) fun a b c d =>
-          { w with
-            p23 := pack32 (lo32 w.p23) a, p67 := pack32 (lo32 w.p67) b
-            p1011 := pack32 (lo32 w.p1011) c, p1415 := pack32 (lo32 w.p1415) d }
-      else if step < 5 then
-        qround (lo32 w.p01) (hi32 w.p45) (lo32 w.p1011) (hi32 w.p1415) fun a b c d =>
-          { w with
-            p01 := pack32 a (hi32 w.p01), p45 := pack32 (lo32 w.p45) b
-            p1011 := pack32 c (hi32 w.p1011), p1415 := pack32 (lo32 w.p1415) d }
-      else if step < 6 then
-        qround (hi32 w.p01) (lo32 w.p67) (hi32 w.p1011) (lo32 w.p1213) fun a b c d =>
-          { w with
-            p01 := pack32 (lo32 w.p01) a, p67 := pack32 b (hi32 w.p67)
-            p1011 := pack32 (lo32 w.p1011) c, p1213 := pack32 d (hi32 w.p1213) }
-      else if step < 7 then
-        qround (lo32 w.p23) (hi32 w.p67) (lo32 w.p89) (hi32 w.p1213) fun a b c d =>
-          { w with
-            p23 := pack32 a (hi32 w.p23), p67 := pack32 (lo32 w.p67) b
-            p89 := pack32 c (hi32 w.p89), p1213 := pack32 (lo32 w.p1213) d }
-      else
-        qround (hi32 w.p23) (lo32 w.p45) (hi32 w.p89) (lo32 w.p1415) fun a b c d =>
-          { w with
-            p23 := pack32 (lo32 w.p23) a, p45 := pack32 b (hi32 w.p45)
-            p89 := pack32 (lo32 w.p89) c, p1415 := pack32 d (hi32 w.p1415) }
-    doubleRoundLoop (step + 1) w
-  else
-    w
+/-- One ChaCha20 double round (4 column + 4 diagonal quarter rounds) directly on 16 `UInt32` words. -/
+@[secret, inline] def doubleRound (w : @* Words) : @* Words :=
+  qround w.w0 w.w4 w.w8  w.w12 fun w0 w4 w8  w12 =>
+  qround w.w1 w.w5 w.w9  w.w13 fun w1 w5 w9  w13 =>
+  qround w.w2 w.w6 w.w10 w.w14 fun w2 w6 w10 w14 =>
+  qround w.w3 w.w7 w.w11 w.w15 fun w3 w7 w11 w15 =>
+  qround w0   w5   w10   w15   fun w0 w5 w10 w15 =>
+  qround w1   w6   w11   w12   fun w1 w6 w11 w12 =>
+  qround w2   w7   w8    w13   fun w2 w7 w8  w13 =>
+  qround w3   w4   w9    w14   fun w3 w4 w9  w14 =>
+    { w with w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15 }
 
-/-- One ChaCha20 double round (column then diagonal quarter rounds), packed in 8 `UInt64` limbs. -/
-@[secret, noinline] def doubleRound (w : @* Words) : @* Words :=
-  doubleRoundLoop 0 w
+/-- Wordwise modular addition of `src` into unique `dst`. -/
+@[secret, inline] def addWords (dst : @* Words) (src : @& Words) : @* Words :=
+  { dst with
+    w0 := dst.w0 + src.w0, w1 := dst.w1 + src.w1, w2 := dst.w2 + src.w2, w3 := dst.w3 + src.w3
+    w4 := dst.w4 + src.w4, w5 := dst.w5 + src.w5, w6 := dst.w6 + src.w6, w7 := dst.w7 + src.w7
+    w8 := dst.w8 + src.w8, w9 := dst.w9 + src.w9, w10 := dst.w10 + src.w10, w11 := dst.w11 + src.w11
+    w12 := dst.w12 + src.w12, w13 := dst.w13 + src.w13, w14 := dst.w14 + src.w14, w15 := dst.w15 + src.w15 }
 
-@[secret, inline] private def addPair32 (a b : UInt64) : UInt64 :=
-  pack32 (lo32 a + lo32 b) (hi32 a + hi32 b)
+/-- Fixed 10 double rounds (20 rounds) in place on `@* Words` (16 live `UInt32`s, zero ARM64/x86-64 spills). -/
+@[secret, inline] def blockWords (w : @* Words) : @* Words :=
+  doubleRound (doubleRound (doubleRound (doubleRound (doubleRound
+    (doubleRound (doubleRound (doubleRound (doubleRound (doubleRound w)))))))))
 
-@[secret] private partial def addPairsLoop (i : @pub UInt64) (dst : @* Words) (src : @& Words) : @* Words :=
-  if i < 8 then
-    let dst :=
-      if i < 1 then { dst with p01 := addPair32 dst.p01 src.p01 }
-      else if i < 2 then { dst with p23 := addPair32 dst.p23 src.p23 }
-      else if i < 3 then { dst with p45 := addPair32 dst.p45 src.p45 }
-      else if i < 4 then { dst with p67 := addPair32 dst.p67 src.p67 }
-      else if i < 5 then { dst with p89 := addPair32 dst.p89 src.p89 }
-      else if i < 6 then { dst with p1011 := addPair32 dst.p1011 src.p1011 }
-      else if i < 7 then { dst with p1213 := addPair32 dst.p1213 src.p1213 }
-      else { dst with p1415 := addPair32 dst.p1415 src.p1415 }
-    addPairsLoop (i + 1) dst src
-  else
-    dst
+/-- A 32-bit word from four bytes of `b` at `off`, least significant first; zero if out of bounds. -/
+@[inline] def word (b : @& ByteArray) (off : USize) : UInt32 :=
+  Fast.load32LE b off
 
-/-- Fixed 10 double rounds (20 rounds) + feed-forward as a `@[secret]` scalar kernel. -/
-@[secret] def blockWords (init : @& Words) : @* Words :=
-  let w : @* Words := ⟨0, 0, 0, 0, 0, 0, 0, 0⟩
-  let w := addPairsLoop 0 w init
-  let w := doubleRound (doubleRound (doubleRound (doubleRound (doubleRound
-            (doubleRound (doubleRound (doubleRound (doubleRound (doubleRound w)))))))))
-  addPairsLoop 0 w init
-
-/-- Ten double rounds: down the columns, then down the diagonals. -/
-def rounds : Nat → UInt32 → UInt32 → UInt32 → UInt32 → UInt32 → UInt32 → UInt32 → UInt32 →
-    UInt32 → UInt32 → UInt32 → UInt32 → UInt32 → UInt32 → UInt32 → UInt32 → @* Words
-  | 0, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 =>
-    ⟨pack32 x0 x1, pack32 x2 x3, pack32 x4 x5, pack32 x6 x7,
-     pack32 x8 x9, pack32 x10 x11, pack32 x12 x13, pack32 x14 x15⟩
-  | left + 1, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 =>
-    quarter x0 x4 x8 x12 fun x0 x4 x8 x12 =>
-    quarter x1 x5 x9 x13 fun x1 x5 x9 x13 =>
-    quarter x2 x6 x10 x14 fun x2 x6 x10 x14 =>
-    quarter x3 x7 x11 x15 fun x3 x7 x11 x15 =>
-    quarter x0 x5 x10 x15 fun x0 x5 x10 x15 =>
-    quarter x1 x6 x11 x12 fun x1 x6 x11 x12 =>
-    quarter x2 x7 x8 x13 fun x2 x7 x8 x13 =>
-    quarter x3 x4 x9 x14 fun x3 x4 x9 x14 =>
-    rounds left x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15
-
-/-- A 32-bit word from four bytes of `b` at `i`, least significant first; nothing for bytes not there. -/
-@[inline] def word (b : @& ByteArray) (i : Nat) : UInt32 :=
-  (Fast.byte b i).toUInt32 ||| ((Fast.byte b (i + 1)).toUInt32 <<< 8) ||| ((Fast.byte b (i + 2)).toUInt32 <<< 16) |||
-    ((Fast.byte b (i + 3)).toUInt32 <<< 24)
-
-/-- The 64 bytes of stream for a block, as eight 64-bit words to lay over eight bytes each. `key` is 32
-bytes and `nonce` 12. -/
-def block (key nonce : @& ByteArray) (counter : UInt32) : Array UInt64 :=
+/-- The 64 bytes of stream for a block, returned as an unboxed 16×`UInt32` `Keystream` (`0` heap allocations).
+`key` is 32 bytes and `nonce` 12. -/
+@[inline] def block (key nonce : @& ByteArray) (counter : UInt32) : Keystream :=
   let k0 := word key 0
   let k1 := word key 4
   let k2 := word key 8
@@ -162,43 +116,101 @@ def block (key nonce : @& ByteArray) (counter : UInt32) : Array UInt64 :=
   let n1 := word nonce 4
   let n2 := word nonce 8
   let init : @* Words :=
-    ⟨pack32 0x61707865 0x3320646e, pack32 0x79622d32 0x6b206574,
-     pack32 k0 k1, pack32 k2 k3, pack32 k4 k5, pack32 k6 k7,
-     pack32 counter n0, pack32 n1 n2⟩
-  let w := blockWords init
-  #[declassify% "ChaCha20 keystream word 0" w.p01,
-    declassify% "ChaCha20 keystream word 1" w.p23,
-    declassify% "ChaCha20 keystream word 2" w.p45,
-    declassify% "ChaCha20 keystream word 3" w.p67,
-    declassify% "ChaCha20 keystream word 4" w.p89,
-    declassify% "ChaCha20 keystream word 5" w.p1011,
-    declassify% "ChaCha20 keystream word 6" w.p1213,
-    declassify% "ChaCha20 keystream word 7" w.p1415]
+    ⟨0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+     k0, k1, k2, k3, k4, k5, k6, k7, counter, n0, n1, n2⟩
+  let work : @* Words := ⟨0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩
+  let w := addWords (blockWords (addWords work init)) init
+  let w0  := declassify% "ChaCha20 keystream w0"  w.w0
+  let w1  := declassify% "ChaCha20 keystream w1"  w.w1
+  let w2  := declassify% "ChaCha20 keystream w2"  w.w2
+  let w3  := declassify% "ChaCha20 keystream w3"  w.w3
+  let w4  := declassify% "ChaCha20 keystream w4"  w.w4
+  let w5  := declassify% "ChaCha20 keystream w5"  w.w5
+  let w6  := declassify% "ChaCha20 keystream w6"  w.w6
+  let w7  := declassify% "ChaCha20 keystream w7"  w.w7
+  let w8  := declassify% "ChaCha20 keystream w8"  w.w8
+  let w9  := declassify% "ChaCha20 keystream w9"  w.w9
+  let w10 := declassify% "ChaCha20 keystream w10" w.w10
+  let w11 := declassify% "ChaCha20 keystream w11" w.w11
+  let w12 := declassify% "ChaCha20 keystream w12" w.w12
+  let w13 := declassify% "ChaCha20 keystream w13" w.w13
+  let w14 := declassify% "ChaCha20 keystream w14" w.w14
+  let w15 := declassify% "ChaCha20 keystream w15" w.w15
+  ⟨w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15⟩
 
-/-- The first `n` bytes of a block's stream. -/
+@[inline] private def pair64 (lo hi : UInt32) : UInt64 :=
+  lo.toUInt64 ||| (hi.toUInt64 <<< 32)
+
+/-- Byte `i` (`0..63`) of a block's stream held as eight 64-bit limbs, least significant first. -/
+@[inline] private def ksByte (p0 p1 p2 p3 p4 p5 p6 p7 : UInt64) (i : USize) : UInt8 :=
+  let k := i >>> 3
+  let limb :=
+    if k < 4 then
+      if k < 2 then (if k == 0 then p0 else p1) else (if k == 2 then p2 else p3)
+    else
+      if k < 6 then (if k == 4 then p4 else p5) else (if k == 6 then p6 else p7)
+  (limb >>> ((i &&& 7).toUInt64 <<< 3)).toUInt8
+
+private partial def streamLoop (p0 p1 p2 p3 p4 p5 p6 p7 : UInt64) (i limit : USize) (out : ByteArray) :
+    ByteArray :=
+  if i < limit then
+    streamLoop p0 p1 p2 p3 p4 p5 p6 p7 (i + 1) limit (out.push (ksByte p0 p1 p2 p3 p4 p5 p6 p7 i))
+  else
+    out
+
+/-- The first `n` bytes (up to 64) of a block's stream. -/
 def stream (key nonce : @& ByteArray) (counter : UInt32) (n : Nat) : ByteArray :=
-  let words := block key nonce counter
-  (ByteArray.mk ((List.range n).map fun i => ((words.getD (i / 8) 0) >>> (8 * (i % 8)).toUInt64).toUInt8).toArray)
+  let ks := block key nonce counter
+  let limit : USize := if n ≤ 64 then n.toUSize else 64
+  streamLoop (pair64 ks.w0 ks.w1) (pair64 ks.w2 ks.w3) (pair64 ks.w4 ks.w5) (pair64 ks.w6 ks.w7)
+    (pair64 ks.w8 ks.w9) (pair64 ks.w10 ks.w11) (pair64 ks.w12 ks.w13) (pair64 ks.w14 ks.w15)
+    0 limit (ByteArray.emptyWithCapacity limit.toNat)
+
+@[inline] private def xorWord (d : ByteArray) (off : USize) (w : UInt64) : ByteArray :=
+  Fast.store d off (Fast.load64LE d off ^^^ w)
+
+/-- The end of the message, a byte at a time. -/
+private partial def applyTail (p0 p1 p2 p3 p4 p5 p6 p7 : UInt64) (off i rem : USize) (data : ByteArray) :
+    ByteArray :=
+  if i < rem then
+    let pos := off + i
+    let b := (if h : pos.toNat < data.size then data.uget pos h else 0) ^^^ ksByte p0 p1 p2 p3 p4 p5 p6 p7 i
+    applyTail p0 p1 p2 p3 p4 p5 p6 p7 off (i + 1) rem (Fast.store8 data pos b)
+  else
+    data
+
+private partial def applyLoop (key nonce : @& ByteArray) (counter : UInt32) (off : USize) (data : ByteArray) :
+    ByteArray :=
+  let sz := data.usize
+  if off ≥ sz then
+    data
+  else
+    let ks := block key nonce counter
+    let p0 := pair64 ks.w0 ks.w1
+    let p1 := pair64 ks.w2 ks.w3
+    let p2 := pair64 ks.w4 ks.w5
+    let p3 := pair64 ks.w6 ks.w7
+    let p4 := pair64 ks.w8 ks.w9
+    let p5 := pair64 ks.w10 ks.w11
+    let p6 := pair64 ks.w12 ks.w13
+    let p7 := pair64 ks.w14 ks.w15
+    let rem := sz - off
+    if (64 : USize) ≤ rem then
+      -- A whole block: eight words read, crossed with the stream, and written back where they were.
+      let data := xorWord data off p0
+      let data := xorWord data (off + 8) p1
+      let data := xorWord data (off + 16) p2
+      let data := xorWord data (off + 24) p3
+      let data := xorWord data (off + 32) p4
+      let data := xorWord data (off + 40) p5
+      let data := xorWord data (off + 48) p6
+      let data := xorWord data (off + 56) p7
+      applyLoop key nonce (counter + 1) (off + 64) data
+    else
+      applyTail p0 p1 p2 p3 p4 p5 p6 p7 off 0 rem data
 
 /-- `data` with the stream laid over it from block `counter` on: encryption and decryption alike. -/
 def apply (key nonce : @& ByteArray) (counter : UInt32) (data : ByteArray) : ByteArray :=
-  go key nonce (data.size / 64 + 1) counter 0 data
-where
-  go (key nonce : @& ByteArray) : Nat → UInt32 → USize → ByteArray → ByteArray
-    | 0, _, _, data => data
-    | left + 1, counter, off, data =>
-      if off.toNat ≥ data.size then data
-      else
-        let words := block key nonce counter
-        if off.toNat + 63 < data.size then
-          -- A whole block: eight words read, crossed with the stream, and written back where they were.
-          let data := (List.range 8).foldl (fun data j =>
-            let at_ := off + USize.ofNat (8 * j)
-            if h8 : at_.toNat + 7 < data.size then Fast.store data at_ (Fast.load data at_ h8 ^^^ words.getD j 0) else data) data
-          go key nonce left (counter + 1) (off + 64) data
-        else
-          -- The end of the message, a byte at a time.
-          (List.range (data.size - off.toNat)).foldl (fun data i =>
-            data.set! (off.toNat + i) (Fast.byte data (off.toNat + i) ^^^ ((words.getD (i / 8) 0) >>> (8 * (i % 8)).toUInt64).toUInt8)) data
+  applyLoop key nonce counter 0 data
 
 end Tls.ChaCha20

@@ -97,10 +97,3 @@ lean_obj_res silo_hw_command_line(void) {
     memcpy(lean_sarray_cptr(bytes), boot_command_line, length);
     return bytes;
 }
-
-lean_obj_res silo_hw_pause(void) {
-#if defined(__x86_64__)
-    __asm__ volatile("pause");
-#endif
-    return lean_box(0);
-}

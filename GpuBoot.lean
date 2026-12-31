@@ -499,9 +499,9 @@ def tryChannel (m : Machine) : IO (Machine × String) := do
   let some (first, last) := running.regions[0]? | return (m, "the firmware named no usable memory\n")
   let floor := max ((first + 0x1fffff) &&& ~~~(0x1fffff : UInt64)) 0x200000
   let top := (last + 1) &&& ~~~(0x1fffff : UInt64)
-  let direct ← Hw.openDirect (m.card.registers + 0x00700000) (0x100000 : USize)
-  tell (if direct then "the processor reaches the card's memory opening itself" else "the card's memory opening is reached by asking the host each time")
-  let world : World := { card := m.card, queues := running.queues, free := top, floor, direct, say := tell }
+  let directBase ← Hw.openDirect (m.card.registers + 0x00700000) (0x100000 : USize)
+  tell (if directBase != 0 then "the processor reaches the card's memory opening itself" else "the card's memory opening is reached by asking the host each time")
+  let world : World := { card := m.card, queues := running.queues, free := top, floor, directBase, say := tell }
   if let some keys := running.keys then
     -- Confidential mode: first, what of card memory can be reached at all.
     let staging ← Hw.allocSecond 0x100000

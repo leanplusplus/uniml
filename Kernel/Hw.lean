@@ -1,14 +1,11 @@
+import Init.System.Volatile
+
 /-! # The machine, as far as Lean may touch it
 
-Everything a driver does to hardware goes through the handful of functions here, implemented in C per
-platform (`rt/bare/hw.c`). They are deliberately narrow:
-
-  - device registers can be read and written only inside the windows the boot loader announced;
-  - memory shared with devices comes from one arena set aside at boot, and bytes move in and out of it only
-    as copies, checked to lie inside it.
-
-So a mistake in a driver, or a device answering with a wild length, cannot reach the Lean heap, the stack or
-the code: the worst a bad address does is stop the machine. No function here hands Lean a pointer.
+Everything a driver does to hardware goes through the handful of functions here. Control-plane PCI
+discovery, BAR claiming, and bounds-checked bulk DMA copies are implemented in C per platform
+(`rt/bare/hw.c`, `boot/efi/hw.c`, `boot/hw.c`); hot data-plane volatile MMIO/ring loads, stores,
+memory fences, and spin-wait hints lower directly to single instructions via `Init.System.Volatile`.
 
 All logic about what the registers and the shared memory mean is in Lean (`Kernel/Virtq.lean`,
 `Kernel/Virtio.lean`). -/
@@ -75,53 +72,54 @@ opaque read (address : UInt64) (width : UInt8) : BaseIO UInt32
 @[extern "silo_hw_write"]
 opaque write (address : UInt64) (width : UInt8) (value : UInt32) : BaseIO Unit
 
-/-- `size` bytes of device memory copied into `bytes` from place `at_` on, where `bytes` is: nothing is
-allocated. Stops the machine if `bytes` has another owner or is too short. -/
-@[extern "silo_hw_load_into"]
-opaque loadInto (address : UInt64) (bytes : ByteArray) (at_ size : USize) : BaseIO ByteArray
+/-- Writes a two-byte big-endian length `size` at `at_` in `bytes` and copies `size` bytes of device
+memory into `bytes` from `at_ + 2` on, in place without allocating. Stops the machine if `bytes` has
+another owner or is too short. -/
+@[extern "silo_hw_load_frame"]
+opaque loadFrame (address : UInt64) (bytes : @& ByteArray) (at_ size : USize) : BaseIO Unit
 
 /-- `size` bytes of `bytes` from place `at_` on copied into device memory. -/
 @[extern "silo_hw_store_from"]
 opaque storeFrom (address : UInt64) (bytes : @& ByteArray) (at_ size : USize) : BaseIO Unit
 
-/-- Two bytes of device memory at an even address, least significant first, read in one go: what a
-position in a queue must be read with, since the device changes it while it is read, and bytes copied one
-at a time can come out half old and half new. -/
-@[extern "silo_hw_load16"]
-opaque load16 (address : UInt64) : BaseIO UInt16
+/-- Two bytes of device memory at an even address, least significant first, read in one go via inline
+`Volatile.load16`. -/
+@[inline] def load16 (address : UInt64) : BaseIO UInt16 :=
+  Volatile.load16 address
 
-/-- The same, written in one go, and seen by the other side before anything this side reads next. -/
-@[extern "silo_hw_store16"]
-opaque store16 (address : UInt64) (value : UInt16) : BaseIO Unit
+/-- Two bytes of device memory written in one go via inline `Volatile.store16`, followed by a full
+`Volatile.fence` (`mfence`) so it is visible before any subsequent notification-suppression read. -/
+@[inline] def store16 (address : UInt64) (value : UInt16) : BaseIO Unit := do
+  Volatile.store16 address value
+  Volatile.fence
 
 /-- The boot loader's command line, as the bytes it gave. -/
 @[extern "silo_hw_command_line"]
 opaque commandLine : BaseIO ByteArray
 
-/-- A 32-bit device register written by the processor's own store and not by way of the firmware. For a
-register that is the device's own hardware and answers to nothing else (in a trust domain the firmware
-has the host carry out every access it is asked for, and such a register does not hear of it). Stops
-the machine if `address` is not inside a window. -/
-@[extern "silo_hw_write_direct"]
-opaque writeDirect (address : UInt64) (value : UInt32) : BaseIO Unit
+/-- The machine's direct physical/virtual base address for a claimed PCI register `windowBase`,
+resolved once at bring-up so hardware doorbells can be written directly via `Volatile.store32`.
+Returns `0` if the firmware reported no direct address for the window. -/
+@[extern "silo_hw_window_base"]
+opaque windowBase (windowBase : UInt64) : BaseIO UInt64
 
-/-- Four bytes of device memory at an address that is a multiple of four, least significant first, read
-in one go. -/
-@[extern "silo_hw_load32"]
-opaque load32 (address : UInt64) : BaseIO UInt32
+/-- Four bytes of device memory at a 4-byte-aligned address, least significant first, read in one go
+via inline `Volatile.load32`. -/
+@[inline] def load32 (address : UInt64) : BaseIO UInt32 :=
+  Volatile.load32 address
 
-/-- Four bytes of device memory at an address that is a multiple of four, least significant first,
-written in one go. -/
-@[extern "silo_hw_store32"]
-opaque store32 (address : UInt64) (value : UInt32) : BaseIO Unit
+/-- Four bytes of device memory at a 4-byte-aligned address, least significant first, written in one go
+via inline `Volatile.store32`. -/
+@[inline] def store32 (address : UInt64) (value : UInt32) : BaseIO Unit :=
+  Volatile.store32 address value
 
 /-- The processor's count of time, in units of its own: for comparing how long things take with one
 another. Nothing says how many make a second. -/
 @[extern "silo_hw_ticks"]
 opaque ticks : BaseIO UInt64
 
-/-- A hint to the processor that this is a wait loop. -/
-@[extern "silo_hw_pause"]
-opaque pause : BaseIO Unit
+/-- A hint to the processor that this is a wait loop (`pause` / `yield`). -/
+@[inline] def pause : BaseIO Unit :=
+  Volatile.cpuPause
 
 end Kernel.Hw

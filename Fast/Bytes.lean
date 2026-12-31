@@ -34,6 +34,48 @@ theorem size_uset (a : ByteArray) (i : USize) (v : UInt8) (h : i.toNat < a.size)
     {a : ByteArray // a.size = n} :=
   ⟨a.1.uset off v (by rw [a.2]; exact h), by rw [size_uset]; exact a.2⟩
 
+/-- Two bytes from `off`, least significant first; zero if out of bounds. -/
+@[inline] def load16LE (a : @& ByteArray) (off : USize) : UInt16 :=
+  if h : off.toNat + 1 < a.size then
+    (a.uget off (by omega)).toUInt16 |||
+    ((a.uget (off + USize.ofNat 1) (within 1 h)).toUInt16 <<< 8)
+  else 0
+
+/-- Four bytes from `off`, least significant first; zero if out of bounds. -/
+@[inline] def load32LE (a : @& ByteArray) (off : USize) : UInt32 :=
+  if h : off.toNat + 3 < a.size then
+    (a.uget off (by omega)).toUInt32 |||
+    ((a.uget (off + USize.ofNat 1) (within 1 (by omega))).toUInt32 <<< 8) |||
+    ((a.uget (off + USize.ofNat 2) (within 2 (by omega))).toUInt32 <<< 16) |||
+    ((a.uget (off + USize.ofNat 3) (within 3 h)).toUInt32 <<< 24)
+  else 0
+
+/-- Eight bytes from `off`, least significant first; zero if out of bounds. -/
+@[inline] def load64LE (a : @& ByteArray) (off : USize) : UInt64 :=
+  if h : off.toNat + 7 < a.size then load a off h else 0
+
+/-- One byte written at `off` in place when it fits; unchanged when not. -/
+@[inline] def store8 (a : ByteArray) (off : USize) (x : UInt8) : ByteArray :=
+  if h : off.toNat < a.size then a.uset off x h else a
+
+/-- Two bytes written at `off`, least significant first, with a single bounds check. -/
+@[inline] def store16LE (a : ByteArray) (off : USize) (x : UInt16) : ByteArray :=
+  if h : off.toNat + 1 < a.size then
+    let r : {b : ByteArray // b.size = a.size} := ⟨a, rfl⟩
+    let r := set1 r off x.toUInt8 (by omega)
+    (set1 r (off + USize.ofNat 1) (x >>> 8).toUInt8 (within 1 h)).1
+  else a
+
+/-- Four bytes written at `off`, least significant first, with a single bounds check. -/
+@[inline] def store32LE (a : ByteArray) (off : USize) (x : UInt32) : ByteArray :=
+  if h : off.toNat + 3 < a.size then
+    let r : {b : ByteArray // b.size = a.size} := ⟨a, rfl⟩
+    let r := set1 r off x.toUInt8 (by omega)
+    let r := set1 r (off + USize.ofNat 1) (x >>> 8).toUInt8 (within 1 (by omega))
+    let r := set1 r (off + USize.ofNat 2) (x >>> 16).toUInt8 (within 2 (by omega))
+    (set1 r (off + USize.ofNat 3) (x >>> 24).toUInt8 (within 3 h)).1
+  else a
+
 /-- Eight bytes written at `off`, least significant first, when they fit; the array as it was when not. -/
 @[inline] def store (a : ByteArray) (off : USize) (x : UInt64) : ByteArray :=
   if h : off.toNat + 7 < a.size then

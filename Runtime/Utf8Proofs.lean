@@ -31,44 +31,23 @@ def encoding (c : UInt32) : List UInt8 :=
 
 /-! ## Writing -/
 
-/-- The bytes `write` packs into a word: how many is above bit 32, and they are below it, first lowest. -/
-def unpack (w : UInt64) : List UInt8 :=
-  if w >>> 32 = 1 then [w.toUInt8]
-  else if w >>> 32 = 2 then [w.toUInt8, (w >>> 8).toUInt8]
-  else if w >>> 32 = 3 then [w.toUInt8, (w >>> 8).toUInt8, (w >>> 16).toUInt8]
-  else [w.toUInt8, (w >>> 8).toUInt8, (w >>> 16).toUInt8, (w >>> 24).toUInt8]
-
-theorem unpack_one (w : UInt64) (h : w >>> 32 = 1) : unpack w = [w.toUInt8] := by simp [unpack, h]
-
-theorem unpack_two (w : UInt64) (h : w >>> 32 = 2) : unpack w = [w.toUInt8, (w >>> 8).toUInt8] := by
-  simp [unpack, h]
-
-theorem unpack_three (w : UInt64) (h : w >>> 32 = 3) :
-    unpack w = [w.toUInt8, (w >>> 8).toUInt8, (w >>> 16).toUInt8] := by
-  simp [unpack, h]
-
-theorem unpack_four (w : UInt64) (h : w >>> 32 = 4) :
-    unpack w = [w.toUInt8, (w >>> 8).toUInt8, (w >>> 16).toUInt8, (w >>> 24).toUInt8] := by
-  simp [unpack, h]
+/-- The bytes `write` returns in `(bytes, width)`: `width` bytes taken little-endian from `bytes`. -/
+def unpack : UInt32 × UInt8 → List UInt8
+  | (w, 1) => [w.toUInt8]
+  | (w, 2) => [w.toUInt8, (w >>> 8).toUInt8]
+  | (w, 3) => [w.toUInt8, (w >>> 8).toUInt8, (w >>> 16).toUInt8]
+  | (w, _) => [w.toUInt8, (w >>> 8).toUInt8, (w >>> 16).toUInt8, (w >>> 24).toUInt8]
 
 /-- `write` gives the standard's bytes, for every character up to U+10FFFF. -/
 theorem write_encoding (c : UInt32) (h : c ≤ 0x10FFFF) : unpack (write c) = encoding c := by
   simp only [write, encoding]
   split
-  · refine (unpack_one _ ?_).trans ?_
-    · bv_decide
-    · simp only [List.cons.injEq, and_true]; bv_decide
+  · simp only [unpack]
   · split
-    · refine (unpack_two _ ?_).trans ?_
-      · bv_decide
-      · simp only [List.cons.injEq, and_true]; bv_decide
+    · simp only [unpack, List.cons.injEq, and_true]; bv_decide
     · split
-      · refine (unpack_three _ ?_).trans ?_
-        · bv_decide
-        · simp only [List.cons.injEq, and_true]; bv_decide
-      · refine (unpack_four _ ?_).trans ?_
-        · bv_decide
-        · simp only [List.cons.injEq, and_true]; bv_decide
+      · simp only [unpack, List.cons.injEq, and_true]; bv_decide
+      · simp only [unpack, List.cons.injEq, and_true]; bv_decide
 
 /-! ## Reading
 
@@ -95,8 +74,8 @@ theorem strict_eq (b0 b1 b2 b3 : UInt8) (available : USize) :
     strict b0 b1 b2 b3 available =
       strictOn b0 b1 b2 b3 (decide (available > 1)) (decide (available > 2)) (decide (available > 3)) := rfl
 
-/-- `read`, with the same three questions answered. -/
-def readOn (b0 b1 b2 b3 : UInt8) (a1 a2 a3 : Bool) : UInt64 :=
+/-- `readWord`, with the same three questions answered. -/
+def readWordOn (b0 b1 b2 b3 : UInt8) (a1 a2 a3 : Bool) : UInt64 :=
   let found (c : UInt32) : UInt64 := c.toUInt64 ||| 0x100000000
   let two := ((b0.toUInt32 &&& 0x1F) <<< 6) ||| six b1
   let three := ((b0.toUInt32 &&& 0x0F) <<< 12) ||| (six b1 <<< 6) ||| six b2
@@ -107,9 +86,21 @@ def readOn (b0 b1 b2 b3 : UInt8) (a1 a2 a3 : Bool) : UInt64 :=
   else if b0 &&& 0xF8 == 0xF0 && a3 && four ≥ 0x10000 && four ≤ 0x10FFFF then found four
   else 0
 
-theorem read_eq (b0 b1 b2 b3 : UInt8) (available : USize) :
-    read b0 b1 b2 b3 available =
-      readOn b0 b1 b2 b3 (decide (available > 1)) (decide (available > 2)) (decide (available > 3)) := rfl
+theorem readWord_eq (b0 b1 b2 b3 : UInt8) (available : USize) :
+    readWord b0 b1 b2 b3 available =
+      readWordOn b0 b1 b2 b3 (decide (available > 1)) (decide (available > 2)) (decide (available > 3)) := by
+  unfold readWord read readWordOn
+  dsimp only []
+  generalize (b0 &&& 128 == 0) = c1
+  generalize (b0 &&& 224 == 192 && decide (available > 1) && decide (((b0.toUInt32 &&& 31) <<< 6 ||| six b1) ≥ 128)) = c2
+  generalize (b0 &&& 240 == 224 && decide (available > 2) &&
+      decide (((b0.toUInt32 &&& 15) <<< 12 ||| six b1 <<< 6 ||| six b2) ≥ 2048) &&
+      (decide (((b0.toUInt32 &&& 15) <<< 12 ||| six b1 <<< 6 ||| six b2) < 55296) ||
+        decide (((b0.toUInt32 &&& 15) <<< 12 ||| six b1 <<< 6 ||| six b2) > 57343))) = c3
+  generalize (b0 &&& 248 == 240 && decide (available > 3) &&
+      decide (((b0.toUInt32 &&& 7) <<< 18 ||| six b1 <<< 12 ||| six b2 <<< 6 ||| six b3) ≥ 65536) &&
+      decide (((b0.toUInt32 &&& 7) <<< 18 ||| six b1 <<< 12 ||| six b2 <<< 6 ||| six b3) ≤ 1114111)) = c4
+  cases c1 <;> cases c2 <;> cases c3 <;> cases c4 <;> rfl
 
 /-! ### One byte -/
 
@@ -255,25 +246,52 @@ theorem strict_le (b0 b1 b2 b3 : UInt8) (available : USize) : strict b0 b1 b2 b3
 
 /-! ### What is read, and how far to step -/
 
-/-- Where `strict` finds a well-formed character, `read` returns the character those bytes encode, with bit
-32 set, and `claims` steps over exactly its bytes. `c` is the character put back together from as many bytes
-as `strict` counted. -/
+/-- Where `strict` finds a well-formed character, `read` returns `some c` for the character those bytes
+encode, and `claims` steps over exactly its bytes. -/
 theorem read_strict (b0 b1 b2 b3 : UInt8) (available : USize) (most : UInt8) :
-    (strict b0 b1 b2 b3 available = 1 → read b0 b1 b2 b3 available = b0.toUInt64 ||| 0x100000000) ∧
+    (strict b0 b1 b2 b3 available = 1 → read b0 b1 b2 b3 available = some b0.toUInt32) ∧
     (strict b0 b1 b2 b3 available = 2 → read b0 b1 b2 b3 available =
-      (((b0.toUInt32 &&& 0x1F) <<< 6) ||| (b1.toUInt32 &&& 0x3F)).toUInt64 ||| 0x100000000) ∧
+      some (((b0.toUInt32 &&& 0x1F) <<< 6) ||| (b1.toUInt32 &&& 0x3F))) ∧
     (strict b0 b1 b2 b3 available = 3 → read b0 b1 b2 b3 available =
-      (((b0.toUInt32 &&& 0x0F) <<< 12) ||| ((b1.toUInt32 &&& 0x3F) <<< 6) |||
-        (b2.toUInt32 &&& 0x3F)).toUInt64 ||| 0x100000000) ∧
+      some (((b0.toUInt32 &&& 0x0F) <<< 12) ||| ((b1.toUInt32 &&& 0x3F) <<< 6) |||
+        (b2.toUInt32 &&& 0x3F))) ∧
     (strict b0 b1 b2 b3 available = 4 → read b0 b1 b2 b3 available =
-      (((b0.toUInt32 &&& 0x07) <<< 18) ||| ((b1.toUInt32 &&& 0x3F) <<< 12) ||| ((b2.toUInt32 &&& 0x3F) <<< 6) |||
-        (b3.toUInt32 &&& 0x3F)).toUInt64 ||| 0x100000000) ∧
+      some (((b0.toUInt32 &&& 0x07) <<< 18) ||| ((b1.toUInt32 &&& 0x3F) <<< 12) ||| ((b2.toUInt32 &&& 0x3F) <<< 6) |||
+        (b3.toUInt32 &&& 0x3F))) ∧
     (strict b0 b1 b2 b3 available ≠ 0 → claims b0 most = strict b0 b1 b2 b3 available) := by
-  rw [strict_eq, read_eq]
-  generalize decide (available > 1) = a1
-  generalize decide (available > 2) = a2
-  generalize decide (available > 3) = a3
-  simp only [strictOn, readOn, claims, six, continues]
-  bv_decide
+  have hWord :
+      (strict b0 b1 b2 b3 available = 1 → readWord b0 b1 b2 b3 available = b0.toUInt64 ||| 0x100000000) ∧
+      (strict b0 b1 b2 b3 available = 2 → readWord b0 b1 b2 b3 available =
+        (((b0.toUInt32 &&& 0x1F) <<< 6) ||| (b1.toUInt32 &&& 0x3F)).toUInt64 ||| 0x100000000) ∧
+      (strict b0 b1 b2 b3 available = 3 → readWord b0 b1 b2 b3 available =
+        (((b0.toUInt32 &&& 0x0F) <<< 12) ||| ((b1.toUInt32 &&& 0x3F) <<< 6) |||
+          (b2.toUInt32 &&& 0x3F)).toUInt64 ||| 0x100000000) ∧
+      (strict b0 b1 b2 b3 available = 4 → readWord b0 b1 b2 b3 available =
+        (((b0.toUInt32 &&& 0x07) <<< 18) ||| ((b1.toUInt32 &&& 0x3F) <<< 12) ||| ((b2.toUInt32 &&& 0x3F) <<< 6) |||
+          (b3.toUInt32 &&& 0x3F)).toUInt64 ||| 0x100000000) ∧
+      (strict b0 b1 b2 b3 available ≠ 0 → claims b0 most = strict b0 b1 b2 b3 available) := by
+    rw [strict_eq, readWord_eq]
+    generalize decide (available > 1) = a1
+    generalize decide (available > 2) = a2
+    generalize decide (available > 3) = a3
+    simp only [strictOn, readWordOn, claims, six, continues]
+    bv_decide
+  have inj : ∀ (o : Option UInt32) (x : UInt32),
+      (match o with | some c => c.toUInt64 ||| 0x100000000 | none => 0) = x.toUInt64 ||| 0x100000000 → o = some x := by
+    intro o x h
+    cases o with
+    | none => exfalso; revert h; bv_decide
+    | some c => congr 1; revert h; bv_decide
+  have inj1 : ∀ (o : Option UInt32),
+      (match o with | some c => c.toUInt64 ||| 0x100000000 | none => 0) = b0.toUInt64 ||| 0x100000000 → o = some b0.toUInt32 := by
+    intro o h
+    apply inj o b0.toUInt32
+    have hb : b0.toUInt32.toUInt64 = b0.toUInt64 := by bv_decide
+    rw [hb]; exact h
+  exact ⟨fun h => inj1 _ (hWord.1 h),
+         fun h => inj _ _ (hWord.2.1 h),
+         fun h => inj _ _ (hWord.2.2.1 h),
+         fun h => inj _ _ (hWord.2.2.2.1 h),
+         hWord.2.2.2.2⟩
 
 end Runtime.Utf8

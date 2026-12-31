@@ -13,7 +13,7 @@ import Tls.Sha256
 import Kernel.Hw
 import Platform
 
-/-! Freestanding EFI check of the cryptography written in this repository and all 52 `@[secret]`
+/-! Freestanding EFI check of the cryptography written in this repository and all 46 `@[secret]`
 constant-time primitives across `Secret`, `Tls.{X25519,ChaCha20,Poly1305}`, and
 `Uniml.Crypto.{Aes,Gcm,P384}` (including live `consumeWipe` execution through
 `lean_wipe_free_ctor` -> `mi_free` -> `rt_free`). Uses `Platform.write` and `Kernel.Hw.ticks`
@@ -183,7 +183,7 @@ def main : IO UInt32 := do
   if let .ok _ := Uniml.Gpu.Exchange.cardKey chain then
     say "FAILED: exchange: a chain not signed from the built-in certificate is taken"
     failed := failed + 1
-  -- Exercise `Secret` (3), `Tls.{X25519,ChaCha20,Poly1305}` (30), and `Uniml.Crypto.{Aes,Gcm,P384}` (19) = 52 `@[secret]` primitives.
+  -- Exercise `Secret` (3), `Tls.{X25519,ChaCha20,Poly1305}` (24), and `Uniml.Crypto.{Aes,Gcm,P384}` (19) = 46 `@[secret]` primitives.
   -- Secret.lean (3)
   let sb1 := Secret.selectBit 1 11 22
   let sb0 := Secret.selectBit 0 11 22
@@ -225,9 +225,13 @@ def main : IO UInt32 := do
   failed := failed + (← check "Poly1305 tag" (hexOf (Tls.Poly1305.tag cKey cPlain)) "e51ce0a95006ff6cfbca7beb253a7453")
   let cRot := Tls.ChaCha20.rotl 0x12345678 7
   let cInit : @* Tls.ChaCha20.Words :=
-    ⟨0x3320646e61707865, 0x6b20657479622d32, 0x0000000200000001, 0x0000000400000003,
-     0x0000000600000005, 0x0000000800000007, 0x0000000900000000, 0x0000000b0000000a⟩
-  let cW := Tls.ChaCha20.blockWords cInit
+    ⟨0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+     1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 10, 11⟩
+  let cWork : @* Tls.ChaCha20.Words :=
+    ⟨0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩
+  let cDr := Tls.ChaCha20.doubleRound cWork
+  let cAdd := Tls.ChaCha20.addWords cDr cInit
+  let cW := Tls.ChaCha20.blockWords cAdd
   let pAcc0 : @* Tls.Poly1305.Acc := ⟨0, 0, 0, 0, 0⟩
   let pR : @* Tls.Poly1305.Acc := ⟨3, 4, 5, 6, 7⟩
   let pAcc1 := Tls.Poly1305.step pAcc0 1 2 0x1000000 pR
@@ -278,7 +282,7 @@ def main : IO UInt32 := do
   let _ := (cRot, cW, pAcc2, feBytes.size)
   say s!"crypto-check-efi: secret primitives summary tr={tr} cw={cw} ww={ww} sw={sw} pm={pm1}/{pm0} eq={weqSame}/{weqDiff}/{seqSame}/{seqDiff}/{steqSame}/{steqDiff}/{seq4Same}/{seq4Diff} rot={cRot} fe={feBytes.size}"
   if failed == 0 then
-    say "crypto-check-efi: AES-256, GCM, HMAC-SHA-384, HKDF-SHA-384, P-384, RSA-PSS, SPDM exchange, X25519, ChaCha20-Poly1305, and all 52 @[secret] primitives PASSED"
+    say "crypto-check-efi: AES-256, GCM, HMAC-SHA-384, HKDF-SHA-384, P-384, RSA-PSS, SPDM exchange, X25519, ChaCha20-Poly1305, and all 46 @[secret] primitives PASSED"
   else
     say s!"crypto-check-efi: {failed} check(s) FAILED"
   return (if failed == 0 then 0 else 1)
